@@ -1,0 +1,70 @@
+# Token Radar — a pre-token launch radar (token-radar-01)
+
+An entry for the make.fun bounty
+[`token-radar-01`](https://make.fun/bounty/token-radar-01): a dashboard that
+ranks protocols whose token does not exist yet by an implied value, and shows
+a reader how to farm each one. $1,325 in prizes, 1st place $1,000.
+
+## What it does
+
+`main.ts` (Node 22, standard library only) reads the sealed snapshot at
+`/input/snapshot.json`, scores every pre-token protocol with the model in
+`lib/model.ts`, writes the ranked board to `/output/board.json`, writes the
+dashboard's data beside the page, copies `dashboard/` and `screenshots/` to
+`/output`, and writes `/output/dossier.json` with the vendored make.fun
+library.
+
+## The model (radar-2)
+
+`implied = round(TVL × multiple × growthMult × maturityMult)`
+
+- `multiple` — **measured, not guessed**: the median market-cap / TVL ratio
+  of the 119 live, non-CEX protocols in the same snapshot that record a
+  market cap (0.2460). Computed at run time; the dashboard prints the set
+  size beside it.
+- `growthMult = 1 + clamp(change_7d, −60, 120)/100 × 0.5` — the clamp exists
+  because one protocol in the snapshot moved +4,448% in a week.
+- `maturityMult = 0.6 + min(age_days, 1095)/1095 × 0.4` — age is the time
+  since DefiLlama first listed the protocol, the best record of how long it
+  has run with no token; unknown age uses 365 days.
+- The program validates itself: it splits the calibration set in two by slug
+  hash, fits the median on one half and predicts the other half's market
+  caps. Hold-out median miss is ×5.06 / ×5.16 — the dashboard prints that
+  error bar next to the formula instead of hiding it.
+
+## The board
+
+178 rows: the 40-protocol watchlist, plus **every** pre-token protocol below
+the $50M floor that passes the house's own watchlist exclusion rule (138).
+72 below-floor protocols were set aside as wrapped, staked or bridged
+products of a token that already trades, and 416 live-token protocols are
+shown in their own view with their recorded market caps — the board never
+mixes a market fact with a model estimate. No protocol name is special-cased.
+
+See [`ANALYSIS.md`](ANALYSIS.md) for the full snapshot analysis, the
+reconciliation, and the alternatives that were tested and rejected
+(category medians, log-log regression).
+
+## Run it
+
+```sh
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input <path-to-snapshot.json>
+node tools/validate.ts --out out --snapshot <path-to-snapshot.json>
+```
+
+`tools/validate.ts` re-implements the gate's seven rows locally
+(dashboard files, board, sort order, watchlist coverage, farm steps,
+screenshots, dossier match). Two runs of `main.ts` write byte-identical
+output.
+
+## Status
+
+Fase 1 done: data pipeline + transparent scoring model, local gate 7/7.
+Fase 2 next: dashboard polish (integrity strip, per-protocol detail pages),
+farm-plan detail, and fresh screenshots of the new board — the screenshots
+in this repo are still the starter's renders of the old 200-row board and
+must be retaken before any submit.
+
+## License
+
+MIT — see `LICENSE`.
