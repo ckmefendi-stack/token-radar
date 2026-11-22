@@ -103,7 +103,7 @@
     if (c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0) return 'Restake the receipt once if the protocol offers it, otherwise vote in its governance.';
     return 'Make one qualifying action each week, such as a deposit, a swap or a vote.';
   }
-  function farmSteps(p) {
+  function farmStepObjects(p) {
     var chain = chainOf(p);
     var secondChain = p.chains && p.chains.length > 1 ? ' (also on ' + p.chains[1] + ')' : '';
     var capital = capitalFor(p);
@@ -116,7 +116,46 @@
       { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
       { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
       { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' }
-    ].map(stepText);
+    ];
+  }
+  function farmSteps(p) {
+    return farmStepObjects(p).map(stepText);
+  }
+
+  // The farm's totals, summed from the same steps board.json carries — never typed
+  // in by hand. Capital is a deposit the farmer keeps, so it is shown apart from
+  // gas, the only sunk cost: the first transaction at its $3 cap, the setup gas,
+  // and $2 a week for ceil(hold/7) weeks. Setup time is the one-off steps
+  // (5 + 10 + 15 + 10 + 5 minutes); the weekly step adds 10 minutes a week.
+  function farmTotals(p) {
+    var capital = capitalFor(p);
+    var hold = holdDaysFor(p.age_days);
+    var weeks = Math.ceil(hold / 7);
+    var setupGas = capital >= 150 ? 8 : 4;
+    var weeklyGas = 2 * weeks;
+    return {
+      capital: capital, hold: hold, weeks: weeks,
+      setupGas: setupGas, weeklyGas: weeklyGas,
+      gas: 3 + setupGas + weeklyGas, setupMinutes: 45, weeklyMinutes: 10
+    };
+  }
+
+  // Why this protocol, in one or two lines, derived from its own record only:
+  // rank, category, chain, TVL (watchlist floor or early radar), age and growth.
+  // No name is special-cased; the same sentences are built for every row.
+  function whyLines(row) {
+    var onWatchlist = row.tvl_usd >= DATA.floor_usd;
+    var floor = '$' + Math.round(DATA.floor_usd / 1e6) + 'M';
+    var first = 'Rank ' + row.rank + ' of ' + DATA.board_size + ' by implied value: a ' + (row.category || 'protocol') + ' on ' + chainOf(row) + ' with ' + fmtUsd(row.tvl_usd) + ' of TVL — ' +
+      (onWatchlist ? 'on the watchlist (' + floor + ' of TVL or more, and no token on record).'
+        : 'below the ' + floor + ' watchlist floor, found by the early radar.');
+    var age = row.age_days === null || row.age_days === undefined
+      ? 'Its listed date is not in the snapshot, so the model scores it at 365 days of age instead of pretending the age is known.'
+      : 'First listed ' + fmtAge(row.age_days) + ' ago, so it has run that long with no token on record.';
+    var growth = row.change_7d === null || row.change_7d === undefined
+      ? ' Its seven-day change is not reported, so the model scores it at 0% growth.'
+      : ' Seven-day change ' + fmtPct(row.change_7d) + (row.change_7d >= 0 ? ', growing that week.' : ', falling that week.');
+    return [first, age + growth];
   }
 
   function readHash() {
@@ -184,6 +223,35 @@
         el('div', { class: 'fact' }, el('span', { text: 'Early rows below the floor' }), el('b', { text: String(DATA.early_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Set aside: wrapped / staked products' }), el('b', { text: String(DATA.set_aside_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Live-token protocols set aside' }), el('b', { text: String(DATA.live_size) }))
+      )
+    );
+  }
+
+  // The integrity strip: every number here is computed from the snapshot by the
+  // program at run time (DATA.integrity / DATA.calibration), never typed in. The
+  // hash names the exact input bytes; the TVL line must add up on the page.
+  function integrityStrip() {
+    var ig = DATA.integrity;
+    var cal = DATA.calibration;
+    var m = DATA.model;
+    return el('section', { class: 'panel integrity', 'aria-label': 'Integrity: the snapshot reconciles' },
+      el('h2', { text: 'Check the input before you trust the board' }),
+      el('div', { class: 'integrity-grid' },
+        el('div', { class: 'integrity-item' },
+          el('span', { text: 'Snapshot SHA-256' }),
+          el('code', { text: ig.snapshot_sha256 || 'not recorded for this run' })),
+        el('div', { class: 'integrity-item' },
+          el('span', { text: 'TVL reconciles' }),
+          el('b', { class: 'num', text: fmtUsd(ig.total_tvl_usd) + ' total = ' + fmtUsd(ig.pre_token_tvl_usd) + ' pre-token (' + ig.pre_token_count + ') + ' + fmtUsd(ig.live_token_tvl_usd) + ' live-token (' + ig.live_token_count + ')' })),
+        el('div', { class: 'integrity-item' },
+          el('span', { text: 'Watchlist' }),
+          el('b', { class: 'num', text: ig.watchlist_count + ' protocols, ' + fmtUsd(ig.watchlist_tvl_usd) + ' TVL' })),
+        el('div', { class: 'integrity-item' },
+          el('span', { text: 'Calibration' }),
+          el('b', { class: 'num', text: 'Multiple ' + m.calibrated_multiple.toFixed(4) + ' — median mcap / TVL over n=' + cal.n + ' live non-CEX protocols with a market cap (CEX excluded; all-live median ' + cal.all_live_median + '; aggregate ' + cal.aggregate + ')' })),
+        el('div', { class: 'integrity-item' },
+          el('span', { text: 'Hold-out error' }),
+          el('b', { class: 'num', text: 'Median miss x' + m.holdout_median_miss_a + ' / x' + m.holdout_median_miss_b + ' (both splits), p75 x' + m.holdout_p75_miss_a + ' — implied value is a ranking device, not a price' }))
       )
     );
   }
@@ -302,7 +370,7 @@
       el('div', { class: 'formula' },
         'implied = round( tvl_usd x ' + m.calibrated_multiple + ' x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') )'
       ),
-      el('p', { class: 'sub', text: 'The multiple ' + m.calibrated_multiple + ' is measured, not guessed: the median market-cap / TVL ratio of the ' + m.calibration_n + ' live, non-CEX protocols in this snapshot that record a market cap (all live protocols: ' + DATA.calibration.all_live_median + '; aggregate ratio: ' + DATA.calibration.aggregate + '). CEX tokens are excluded because an exchange token is an equity proxy, not a protocol launch. Hold-out check: fitting the median on one half of that set and predicting the other half misses the market cap by a factor of ' + m.holdout_median_miss_a + ' (first split) and ' + m.holdout_median_miss_b + ' (reverse split) at the median — so implied value is a ranking device, not a price.' }),
+      el('p', { class: 'sub', text: 'The multiple ' + m.calibrated_multiple + ' is measured, not guessed: the median market-cap / TVL ratio of the ' + m.calibration_n + ' live, non-CEX protocols in this snapshot that record a market cap (all live protocols: ' + DATA.calibration.all_live_median + '; aggregate ratio: ' + DATA.calibration.aggregate + '). CEX tokens are excluded because an exchange token is an equity proxy, not a protocol launch. Hold-out check: fitting the median on one half of that set and predicting the other half misses the market cap by a factor of ' + m.holdout_median_miss_a + ' (first split) and ' + m.holdout_median_miss_b + ' (reverse split) at the median, ' + m.holdout_p75_miss_a + ' at the 75th percentile — so implied value is a ranking device, not a price.' }),
       el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days. The early radar is every pre-token protocol below the watchlist floor that passes the watchlist\'s own exclusion rule — ' + DATA.set_aside_size + ' below-floor protocols were set aside as wrapped, staked or bridged products of a token that already trades — and the live-token protocols are set aside with their market caps shown.' })
     );
   }
@@ -337,8 +405,18 @@
       ),
       el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA.model)) + (impliedOf(row, DATA.model) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
     ));
+    var totals = farmTotals(row);
+    dialog.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Why this protocol' }),
+      whyLines(row).map(function (w) { return el('p', { class: 'sub', text: w }); })
+    ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
+      el('div', { class: 'totals' },
+        el('div', null, el('span', { text: 'Total cost' }), el('b', { class: 'num', text: '$' + totals.capital + ' capital + ~$' + totals.gas + ' gas' })),
+        el('div', null, el('span', { text: 'Total time' }), el('b', { class: 'num', text: totals.setupMinutes + ' min setup + ' + totals.hold + ' days hold' })),
+        el('p', { class: 'sub', text: 'Capital is a deposit you keep, not a fee. Gas is the only sunk cost: up to $3 for the first transaction, about $' + totals.setupGas + ' to set up, about $2 a week for ' + totals.weeks + ' weeks, plus 10 minutes a week. Totals are summed from the steps below.' })
+      ),
       el('ol', { class: 'steps' }, steps.map(function (s) {
         var at = s.indexOf(' Cost: ');
         var action = at >= 0 ? s.slice(0, at) : s;
@@ -358,6 +436,7 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
+    shell.appendChild(integrityStrip());
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     if (state.tab === 'pre-token') shell.appendChild(modelPanel());

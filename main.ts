@@ -14,6 +14,7 @@
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
@@ -42,8 +43,10 @@ if (!existsSync(inputFile)) {
 }
 const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
-const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
+const snapshotBytes = readFileSync(inputFile);
+const snapshotSha256 = createHash('sha256').update(snapshotBytes).digest('hex');
+const snapshot = parseSnapshot(snapshotBytes.toString('utf8'));
+const { board, radar } = buildRadar(snapshot, undefined, snapshotSha256);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
   process.stderr.write(`token radar: the model wrote a board the gate refuses: ${issue}\n`);
@@ -87,6 +90,7 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.set_aside_size} set aside as wrapped/staked products, ${radar.live_size} live shown)\n` +
-    `token radar: radar-2 calibration: multiple ${radar.calibration.multiple} (median mcap/TVL, n=${radar.calibration.n} live non-CEX), hold-out median miss x${radar.calibration.holdout_median_miss_a} / x${radar.calibration.holdout_median_miss_b}\n` +
+    `token radar: radar-2 calibration: multiple ${radar.calibration.multiple} (median mcap/TVL, n=${radar.calibration.n} live non-CEX), hold-out median miss x${radar.calibration.holdout_median_miss_a} / x${radar.calibration.holdout_median_miss_b}, p75 x${radar.calibration.holdout_p75_miss_a}\n` +
+    `token radar: integrity: snapshot sha256 ${radar.integrity.snapshot_sha256}, ${radar.integrity.total_protocols} protocols, TVL $${radar.integrity.total_tvl_usd} = pre-token $${radar.integrity.pre_token_tvl_usd} (${radar.integrity.pre_token_count}) + live $${radar.integrity.live_token_tvl_usd} (${radar.integrity.live_token_count}), watchlist $${radar.integrity.watchlist_tvl_usd}\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );

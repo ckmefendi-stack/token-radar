@@ -180,6 +180,22 @@ export interface Calibration {
   holdout_median_miss_b: number;
 }
 
+/** The snapshot's own reconciliation, computed from its protocols at run time: the
+ *  totals must add up (pre-token + live-token = all), and the dashboard prints them
+ *  beside the snapshot's SHA-256 so a reader can check the input bytes, not a claim. */
+export interface Integrity {
+  /** SHA-256 of the snapshot.json bytes this run read (empty when the caller did not pass it). */
+  snapshot_sha256: string;
+  total_protocols: number;
+  pre_token_count: number;
+  live_token_count: number;
+  total_tvl_usd: number;
+  pre_token_tvl_usd: number;
+  live_token_tvl_usd: number;
+  watchlist_tvl_usd: number;
+  watchlist_count: number;
+}
+
 /** Everything the dashboard needs: the board, the live set, and the model it runs. */
 export interface RadarData {
   as_of: string;
@@ -187,6 +203,7 @@ export interface RadarData {
   floor_usd: number;
   model: ModelConstants;
   model_version: string;
+  integrity: Integrity;
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -551,10 +568,47 @@ export function radarRow(row: BoardRow): RadarRow {
   };
 }
 
+/** The snapshot reconciled against itself: counts and TVL by token status, plus the
+ *  watchlist's own TVL. Pre-token + live-token must equal the all-protocols total;
+ *  the dashboard prints all three numbers so the sum is checkable on the page. */
+export function reconcile(snapshot: Snapshot, snapshotSha256 = ''): Integrity {
+  let preCount = 0;
+  let liveCount = 0;
+  let preTvl = 0;
+  let liveTvl = 0;
+  for (const p of snapshot.protocols) {
+    if (isPreToken(p)) {
+      preCount++;
+      preTvl += p.tvl_usd;
+    } else {
+      liveCount++;
+      liveTvl += p.tvl_usd;
+    }
+  }
+  const index = bySlug(snapshot.protocols);
+  let watchlistTvl = 0;
+  for (const slug of snapshot.watchlist) {
+    const p = index.get(slug);
+    if (p !== undefined) watchlistTvl += p.tvl_usd;
+  }
+  return {
+    snapshot_sha256: snapshotSha256,
+    total_protocols: snapshot.protocols.length,
+    pre_token_count: preCount,
+    live_token_count: liveCount,
+    total_tvl_usd: preTvl + liveTvl,
+    pre_token_tvl_usd: preTvl,
+    live_token_tvl_usd: liveTvl,
+    watchlist_tvl_usd: watchlistTvl,
+    watchlist_count: snapshot.watchlist.length,
+  };
+}
+
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(
   snapshot: Snapshot,
   model: ModelConstants = MODEL,
+  snapshotSha256 = '',
 ): { board: BoardRow[]; radar: RadarData } {
   const calibration = calibrate(snapshot);
   const fullModel: ModelConstants = {
@@ -573,6 +627,7 @@ export function buildRadar(
     floor_usd: snapshot.floor_usd,
     model: fullModel,
     model_version: MODEL_VERSION,
+    integrity: reconcile(snapshot, snapshotSha256),
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: earlySize,

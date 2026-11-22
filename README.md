@@ -60,10 +60,12 @@ output.
 ## Status
 
 Fase 1 done: data pipeline + transparent scoring model, local gate 7/7.
-Fase 2 next: dashboard polish (integrity strip, per-protocol detail pages),
-farm-plan detail, and fresh screenshots of the new board — the screenshots
-in this repo are still the starter's renders of the old 200-row board and
-must be retaken before any submit.
+Fase 2 done (2026-11-22): integrity strip on the dashboard, farm-plan
+totals + per-protocol "why" lines in the detail view, and fresh screenshots
+of the radar-2 board (see ANALYSIS.md §8). Local gate still 7/7, two runs
+byte-identical. Remaining before submit: create the GitHub repo under
+ckmefendi-stack, add the three live make.fun badges, run the official
+`check`, and bundle the build transcript.
 
 ## License
 

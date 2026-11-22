@@ -128,6 +128,18 @@ tbody tr[data-selected="true"] { background: color-mix(in srgb, var(--accent) 8%
 .steps b { display: block; font-weight: 500; }
 .cost { color: var(--muted); font-size: 12px; font-family: var(--font-num); }
 
+.integrity { margin-top: var(--step-4); padding: var(--step-5); display: grid; gap: var(--step-3); }
+.integrity-grid { display: grid; gap: var(--step-3); }
+.integrity-item { display: grid; gap: 2px; padding-top: var(--step-3); border-top: 1px solid var(--border); }
+.integrity-item:first-child { border-top: 0; padding-top: 0; }
+.integrity-item span { color: var(--muted); font-size: 12px; }
+.integrity-item code { font-family: var(--font-num); font-size: 12px; overflow-wrap: anywhere; color: var(--muted); }
+.integrity-item b { font-weight: 500; font-size: 14px; }
+
+.totals { display: grid; gap: var(--step-2); padding: var(--step-3) var(--step-4); margin-bottom: var(--step-4); background: var(--canvas); border: 1px solid var(--border); border-radius: var(--radius-control); }
+.totals div { display: flex; justify-content: space-between; gap: var(--step-3); font-family: var(--font-num); font-size: 13px; }
+.totals span { color: var(--muted); font-family: var(--font-body); }
+
 @media (max-width: 900px) {
   .shell { padding: var(--step-4); }
   .lede { grid-template-columns: 1fr; gap: var(--step-4); }

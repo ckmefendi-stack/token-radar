@@ -167,3 +167,84 @@ factor of ~4–5 either way. Implied value is a ranking device, not a price.
 - Farm plans are derived from category / chains / TVL / age only. They do
   not know whether a points program exists — Fase 2 must not claim one
   does; the plan's verification step says to check the protocol's own page.
+
+## 8. Fase 2 — integrity strip, farm totals, fresh screenshots (2026-11-22)
+
+### 8.1 Integrity strip
+
+The dashboard now opens with a "Check the input before you trust the board"
+strip. Every number in it is computed by the program at run time and carried
+in `data.js` (`radar.integrity`, added in Fase 2; `main.ts` hashes the
+snapshot bytes it read with SHA-256 and passes the digest to `buildRadar`):
+
+- Snapshot SHA-256: `42a71213519479f3a180cc5010cbbf6bd18a2447fa0ad29e4c5122b6c9184393`
+  — the same digest as the kit copy, so a reader can check the input bytes.
+- TVL reconciles: $465.70B total = $135.80B pre-token (342) + $329.90B
+  live-token (416); watchlist 40 protocols, $12.93B TVL.
+- Calibration: multiple 0.2460, median mcap/TVL, n=119 live non-CEX
+  protocols with a market cap (CEX excluded; all-live median 0.2227;
+  aggregate 0.2151).
+- Hold-out error: median miss ×5.06 / ×5.16 (both splits), p75 ×9.78.
+  The model panel now prints the p75 too.
+
+Nothing in the strip is typed in by hand: `main.ts` prints the same
+reconciliation on stdout, and the strip renders the same `data.js` the board
+renders, so strip, board and log cannot disagree.
+
+### 8.2 Farm totals and "why this protocol" in the detail view
+
+Each protocol's detail view now shows, before the seven steps:
+
+- **Total cost** — capital + gas, summed from the same steps `board.json`
+  carries. Capital is a deposit the farmer keeps ($50 / $100 / $150 by TVL
+  tier; the $250 tier never triggers on this snapshot — the largest TVL is
+  $2.75B). Gas is the only sunk cost: $3 cap for the first transaction +
+  $4/$8 setup gas + $2 a week for ceil(hold/7) weeks. Example, rank 1
+  Steakhouse Financial: $150 capital + ~$21 gas (30-day hold, 5 weeks).
+- **Total time** — 45 minutes one-off setup (5 + 10 + 15 + 10 + 5) +
+  the hold (30 / 45 / 60 days by age) + 10 minutes a week.
+- **Why this protocol** — two lines derived from its own record only:
+  rank, category, chain, TVL (watchlist floor vs early radar), age
+  (or "age unknown, scored at 365 days"), and 7-day growth. No name is
+  special-cased; the same sentences are built for every row.
+
+Cross-check: a script parsed all 178 rows' `board.json` farm steps and
+verified capital tier, hold days and setup gas against the TVL/age rules —
+**178 rows, 0 mismatches**. Totals on the page: 4 rows at $150+~$21/30d,
+14 at $100+~$17/30d, 5 at $100+~$25/60d, 4 at $100+~$21/45d,
+88 at $50+~$17/30d, 38 at $50+~$25/60d, 25 at $50+~$21/45d.
+The farm-step strings themselves are unchanged, so the gate's farm_steps
+row is unaffected.
+
+### 8.3 Screenshots retaken (radar-2)
+
+The old screenshots rendered the starter's radar-1 board (200 rows,
+rank 1 $543.6M) and were replaced. New shots, Playwright 1.65.1 +
+chromium headless shell (`npx playwright install --only-shell chromium`;
+script `/tmp/shot/shots.mjs`, viewport 1440×900, `file://` on `out/`):
+
+| File | Shows | Size | Dimensions |
+| --- | --- | --- | --- |
+| `screenshots/1-board.png` | Board + integrity strip, 178 rows, rank 1 $534.9M | 136,274 B | 1440×900 |
+| `screenshots/2-detail.png` | Rank 1 detail: Why + farm totals ($150 + ~$21, 45 min + 30 d) | 208,050 B | 1440×900 |
+| `screenshots/3-filtered.png` | Category filter "Risk Curators", 33 rows shown | 135,618 B | 1440×900 |
+
+All three were read back visually and confirmed to show radar-2 data.
+Sizes are below the RULES' 300–350 KB guidance because a PNG of this
+mostly-white dashboard compresses well; the gate only caps at 512 KiB and
+the dossier at 1.5 MiB — the new dossier is 679,624 bytes. Dashboard
+source is 38,258 bytes, under the 65,536-byte text cap.
+
+One tooling note: navigating a `file://` page to a different `#hash`
+does not reload it, so each shot uses a fresh page (otherwise the detail
+dialog never opens).
+
+### 8.4 Verification after Fase 2
+
+- `node tools/validate.ts --out out`: **7/7 PASS** (dashboard_files,
+  board_file, sorted_by_value, coverage, farm_steps, screenshots,
+  dossier_matches).
+- Two runs of `main.ts` into `out/` and `out2/`: `diff -r` clean —
+  **byte-identical**.
+- Board unchanged by Fase 2: still 178 rows, rank 1 Steakhouse Financial
+  $534,937,903; the changes are dashboard presentation only.
