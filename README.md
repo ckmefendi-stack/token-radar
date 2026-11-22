@@ -1,5 +1,9 @@
 # Token Radar — a pre-token launch radar (token-radar-01)
 
+[![make.fun](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
+[![Rank](https://make.fun/badge/token-radar-01/ckmefendi-stack/token-radar/rank.svg)](https://make.fun/bounty/token-radar-01)
+[![Reward](https://make.fun/badge/token-radar-01/ckmefendi-stack/token-radar/reward.svg)](https://make.fun/bounty/token-radar-01)
+
 An entry for the make.fun bounty
 [`token-radar-01`](https://make.fun/bounty/token-radar-01): a dashboard that
 ranks protocols whose token does not exist yet by an implied value, and shows
