@@ -71,6 +71,12 @@ byte-identical. Remaining before submit: create the GitHub repo under
 ckmefendi-stack, add the three live make.fun badges, run the official
 `check`, and bundle the build transcript.
 
+Fase 3A / S1 done (2026-11-25, local candidate, NOT submitted): one state +
+one derive pipeline, chain filter, pins/watchlist, CSV/JSON export, 3 themes,
+prominent weekly actions — model frozen, parity worst diff 0 over 178 rows.
+Regression 16 passed / 0 failed / 4 skipped (compare + sandbox are S2),
+local gate 7/7, two runs byte-identical (see ANALYSIS.md §9).
+
 ## License
 
 MIT — see `LICENSE`.

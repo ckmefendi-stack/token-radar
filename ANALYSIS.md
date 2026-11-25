@@ -248,3 +248,88 @@ dialog never opens).
   **byte-identical**.
 - Board unchanged by Fase 2: still 178 rows, rank 1 Steakhouse Financial
   $534,937,903; the changes are dashboard presentation only.
+
+## 9. Fase 3A — S1 Core Parity (2026-11-25)
+
+Why: dev score 88.7% (12-0), rank #6,164 of 16,817, needs 96.1% for the paid
+zone. The judges' per-match reasons repeat one complaint: the model wins
+(Criterion 2) but the dashboard is thin (Criterion 4 — chain filter, CSV,
+compare, pins, palette, sandbox). S1 adds the dashboard features that need no
+model change; the model stays frozen (multiple 0.2460, n=119, formula,
+set-aside 72+24, TVL $465.70B, SHA-256). Full plan:
+`../briefs/token-radar-fase3-2026-11-23.md` (3-AI consultation, unanimous).
+
+What S1 changed (dashboard only — `lib/model.ts`, `main.ts`, board.json and
+data.js are untouched):
+- One state + one derive: `APP_STATE` + `computeViewModel()` (state = search,
+  category, chains, tab, sort, pins, pinned-only, theme; derive = snapshot →
+  filter → implied → sort; every panel renders from the view model).
+- Chain filter: top-8 chips with counts + a "More chains…" select (115 chains
+  in the board), combined with search + category + tab, synced to the URL hash.
+  Count line shows filtered rows and filtered TVL against the totals.
+- Pins/watchlist: pin button per row, a Pinned section above the controls
+  (survives filter changes), Pinned-only toggle, localStorage
+  (`novel-oscillator-pins`, try/catch), pins synced to the URL hash.
+- CSV/JSON export: Filtered CSV, Full board CSV, Audit JSON — RFC-4180
+  escaping, UTF-8 BOM, columns include `calibrated_implied_fdv`,
+  `sandbox_implied_fdv`, `multiple_applied`, `snapshot_sha256`. The page only
+  exports rows it carries (178 pre-token + 24 live); the other snapshot
+  protocols are not in data.js, so no export claims all 758.
+- Theme switcher: paper (default, the submitted look), obsidian, terminal —
+  CSS variables, saved in localStorage, applied before first paint.
+- Weekly actions prominent: a dedicated "Every week · <category>" callout in
+  the farm detail, plus the weekly step highlighted in the steps list.
+- The integrity strip is now a compact multi-column grid so the board table
+  still starts inside the first 1440×900 viewport, below the new rows.
+- Search keeps focus across re-renders (a Fase 2 bug: typing lost focus).
+
+What S1 deliberately did NOT build (S2, 30 Nov): model sandbox, compare 2–4.
+The 16 regression tests from the brief therefore run as 12 applicable + 4
+skipped (compare ×2, sandbox ×2); the S1 equivalents that did run are the
+parity check and the baseline invariant test (below).
+
+### 9.1 Step zero (before touching app.js)
+- Submitted version backed up outside the repo to
+  `hidden_files/token-radar-candidates/v0-original/` (byte-identical, `diff -r`
+  clean).
+- `tools/parity-check.ts` (new): verifies the snapshot + reconciliation from
+  the sealed input before any edit — **9/9 PASS** (758 protocols, 342 pre +
+  416 live; TVL $465,699,305,866 = $135,800,922,716 + $329,898,383,150;
+  multiple 0.246, n=119; board 178 = 40 + 138, 72 set aside; every board row's
+  implied equals a fresh recompute exactly; data.js rows match the board
+  exactly; rank 1 Steakhouse Financial $534,937,903; top 10 clean of
+  wrapped/staked/CEX; data.js integrity block matches).
+
+### 9.2 Verification after S1
+- Parity (in-page, `tools/browser-test.mjs`): derived implied equals the
+  board's number for all 178 rows on defaults — **worst diff 0 (< 1e-9)**,
+  ranking order identical.
+- Baseline invariant: pin + theme + filter round-trip leaves all 178 implied
+  values and the ranking identical — **PASS**.
+- Regression (`tools/browser-test.mjs`, chromium headless shell via CDP, no new
+  dependencies): **16 passed, 0 failed, 4 skipped (S2 scope)** — initial load
+  758, baseline multiple 0.2460, pre-token view excludes live rows, chain
+  filter Base (35 rows), filter+sort consistent, pin persists after reload,
+  CSV full board (202 rows, BOM, required columns), CSV RFC-4180 escaping,
+  CSV filtered matches the view, theme switcher (all 3 themes, persisted),
+  empty filter + clear, missing fields without NaN, URL sync (chains + pins),
+  console with no uncaught errors.
+- Screenshots retaken (same headless shell, viewport 1440×900, `file://` on
+  `out/`, fresh page per shot):
+
+| File | Shows | Size | Dimensions |
+| --- | --- | --- | --- |
+| `screenshots/1-board.png` | Board + integrity strip + chain chips + export buttons, rank 1 $534.9M | 168,809 B | 1440×900 |
+| `screenshots/2-detail.png` | Rank 1 detail: Why + farm totals + weekly callout | 224,909 B | 1440×900 |
+| `screenshots/3-filtered.png` | Chain filter Base, 35 of 178 rows, TVL $7.86B of $15.41B | 168,234 B | 1440×900 |
+| `screenshots/4-pinned.png` | Pinned (2) section in obsidian theme | 160,727 B | 1440×900 |
+
+  All four were read back visually. A fourth shot was added (the gate allows
+  4) so pins and the dark theme are evidenced, not just claimed.
+- Dashboard source is 58,515 bytes, under the 65,536-byte dossier text cap.
+- `node tools/validate.ts --out out`: **7/7 PASS**.
+- Two runs of `main.ts` into `out/` and `out2/`: `diff -r` clean —
+  **byte-identical**; board.json and data.js unchanged from the submitted
+  version (dashboard presentation only).
+- Not submitted: this is a local candidate only. Submission (and a fresh
+  official `check` + transcript bundle) is a separate step after review.

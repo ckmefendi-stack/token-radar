@@ -1,13 +1,64 @@
-// Token Radar's plain dashboard. It reads window.RADAR (written beside dashboard/ by main.ts) and
-// renders the ranked board, a filterable table, a per-protocol detail drawer with the model's own
-// inputs and the protocol's farm plan. No network: every byte it shows is in data.js.
+// Token Radar's plain dashboard, Fase 3A (S1). It reads window.RADAR (written beside dashboard/
+// by main.ts) and renders the ranked board, a filterable table, a per-protocol detail drawer
+// with the model's own inputs and the protocol's farm plan. No network: every byte it shows
+// is in data.js.
+//
+// S1 architecture: one state (APP_STATE) + one pure derive (computeViewModel). Every panel
+// renders from the view model, never from the raw dataset. The model itself is frozen:
+// BASELINE_MODEL is DATA.model verbatim, so on defaults the derived implied value is
+// exactly the number board.json carries.
 (function () {
   'use strict';
 
   var DATA = window.RADAR;
   if (!DATA) return;
+
+  // The frozen baseline: the measured multiple 0.2460 (n=119) and the formula's constants,
+  // copied from the snapshot's own data. Nothing in S1 writes to this object.
+  var BASELINE_MODEL = Object.freeze({
+    calibrated_multiple: DATA.model.calibrated_multiple,
+    growth_weight: DATA.model.growth_weight,
+    growth_floor: DATA.model.growth_floor,
+    growth_cap: DATA.model.growth_cap,
+    maturity_floor: DATA.model.maturity_floor,
+    maturity_range: DATA.model.maturity_range,
+    maturity_days: DATA.model.maturity_days,
+    unknown_age_days: DATA.model.unknown_age_days
+  });
+
+  // One state. chains/pins are Sets in memory, serialized to the URL hash as comma lists.
+  var APP_STATE = {
+    q: '', category: 'all', chains: new Set(), tab: 'pre-token',
+    sort: 'implied', dir: -1, selected: null,
+    pins: new Set(), pinnedOnly: false, theme: 'paper'
+  };
+  var PIN_KEY = 'novel-oscillator-pins';
+  var THEME_KEY = 'novel-oscillator-theme';
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null };
+
+  // Storage is best-effort: every read/write is guarded, and the dashboard is correct
+  // with storage empty or blocked.
+  function loadSet(key) {
+    try {
+      var raw = window.localStorage.getItem(key);
+      if (!raw) return new Set();
+      var arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return new Set();
+      return new Set(arr.filter(function (x) { return typeof x === 'string'; }));
+    } catch (e) { return new Set(); }
+  }
+  function saveSet(key, set) {
+    try { window.localStorage.setItem(key, JSON.stringify(Array.from(set))); } catch (e) {}
+  }
+  function loadTheme() {
+    try {
+      var t = window.localStorage.getItem(THEME_KEY);
+      return t === 'obsidian' || t === 'terminal' ? t : 'paper';
+    } catch (e) { return 'paper'; }
+  }
+  function saveTheme(t) { try { window.localStorage.setItem(THEME_KEY, t); } catch (e) {} }
+  function applyTheme(t) { document.documentElement.setAttribute('data-theme', t); }
+  function setTheme(t) { APP_STATE.theme = t; applyTheme(t); saveTheme(t); render(); }
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -158,56 +209,173 @@
     return [first, age + growth];
   }
 
+  // ----- the derive pipeline: state -> view model. Every panel reads this, never DATA directly.
+  function chainCounts(source) {
+    var counts = new Map();
+    source.forEach(function (r) {
+      (r.chains || []).forEach(function (c) { counts.set(c, (counts.get(c) || 0) + 1); });
+    });
+    return counts;
+  }
+  function compareView(a, b) {
+    var key = APP_STATE.sort, av, bv;
+    if (key === 'name') { av = a.row.name.toLowerCase(); bv = b.row.name.toLowerCase(); }
+    else if (key === 'tvl') { av = a.row.tvl_usd; bv = b.row.tvl_usd; }
+    else if (key === 'growth') { av = a.row.change_7d === null ? -Infinity : a.row.change_7d; bv = b.row.change_7d === null ? -Infinity : b.row.change_7d; }
+    else if (key === 'age') { av = a.row.age_days === null ? Infinity : a.row.age_days; bv = b.row.age_days === null ? Infinity : b.row.age_days; }
+    else { av = a.implied; bv = b.implied; }
+    if (av < bv) return -APP_STATE.dir;
+    if (av > bv) return APP_STATE.dir;
+    return a.row.slug < b.row.slug ? -1 : a.row.slug > b.row.slug ? 1 : 0;
+  }
+  function computeViewModel(state) {
+    var isLive = state.tab === 'live';
+    var source = isLive ? DATA.live : DATA.rows;
+    var q = state.q.trim().toLowerCase();
+    var view = [];
+    var filteredTvl = 0;
+    var totalTvl = 0;
+    source.forEach(function (r) { totalTvl += r.tvl_usd; });
+    source.forEach(function (r) {
+      if (state.category !== 'all' && r.category !== state.category) return;
+      if (state.chains.size) {
+        var hit = false;
+        for (var i = 0; i < (r.chains || []).length; i++) if (state.chains.has(r.chains[i])) { hit = true; break; }
+        if (!hit) return;
+      }
+      if (state.pinnedOnly && !state.pins.has(r.slug)) return;
+      if (q) {
+        var hay = [r.name, r.slug, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase();
+        if (hay.indexOf(q) < 0) return;
+      }
+      filteredTvl += r.tvl_usd;
+      view.push({ row: r, implied: isLive ? null : impliedOf(r, BASELINE_MODEL), isLive: isLive });
+    });
+    if (!isLive) view.sort(compareView);
+    var pinned = DATA.rows.filter(function (r) { return state.pins.has(r.slug); })
+      .map(function (r) { return { row: r, implied: impliedOf(r, BASELINE_MODEL), isLive: false }; })
+      .sort(function (a, b) { return b.implied - a.implied; });
+    return {
+      isLive: isLive, view: view, shown: view.length, total: source.length,
+      filteredTvl: filteredTvl, totalTvl: totalTvl,
+      chains: chainCounts(source), pinned: pinned
+    };
+  }
+
+  function togglePin(slug) {
+    if (APP_STATE.pins.has(slug)) APP_STATE.pins.delete(slug);
+    else APP_STATE.pins.add(slug);
+    saveSet(PIN_KEY, APP_STATE.pins);
+    writeHash();
+    render();
+  }
+
   function readHash() {
     var hash = window.location.hash.replace(/^#/, '');
     if (!hash) return;
     var params = new URLSearchParams(hash);
-    if (params.get('q')) state.q = params.get('q');
-    if (params.get('p')) state.selected = params.get('p');
-    if (params.get('category')) state.category = params.get('category');
+    if (params.get('q')) APP_STATE.q = params.get('q');
+    if (params.get('p')) APP_STATE.selected = params.get('p');
+    if (params.get('category')) APP_STATE.category = params.get('category');
+    if (params.get('chain')) params.get('chain').split(',').forEach(function (c) { if (c) APP_STATE.chains.add(c); });
+    if (params.get('pin')) params.get('pin').split(',').forEach(function (s) { if (s) APP_STATE.pins.add(s); });
+    if (params.get('pinned') === '1') APP_STATE.pinnedOnly = true;
   }
   function writeHash() {
     var params = new URLSearchParams();
-    if (state.q) params.set('q', state.q);
-    if (state.category !== 'all') params.set('category', state.category);
-    if (state.selected) params.set('p', state.selected);
+    if (APP_STATE.q) params.set('q', APP_STATE.q);
+    if (APP_STATE.category !== 'all') params.set('category', APP_STATE.category);
+    if (APP_STATE.chains.size) params.set('chain', Array.from(APP_STATE.chains).join(','));
+    if (APP_STATE.pins.size) params.set('pin', Array.from(APP_STATE.pins).join(','));
+    if (APP_STATE.pinnedOnly) params.set('pinned', '1');
+    if (APP_STATE.selected) params.set('p', APP_STATE.selected);
     var next = params.toString();
     if (next) window.history.replaceState(null, '', '#' + next);
     else window.history.replaceState(null, '', window.location.pathname + window.location.search);
   }
 
-  function rows() {
-    var q = state.q.trim().toLowerCase();
-    return DATA.rows.filter(function (r) {
-      if (state.category !== 'all' && r.category !== state.category) return false;
-      if (!q) return true;
-      var hay = [r.name, r.slug, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase();
-      return hay.indexOf(q) >= 0;
-    });
+  // ----- exports: RFC-4180 CSV (BOM) and an audit JSON. The page only exports rows it
+  // carries: the filtered view, or the full board (178 pre-token + 24 live). The other
+  // snapshot protocols are not in data.js, so no export claims to cover all 758.
+  var exportStatus = null;
+  function csvCell(v) {
+    if (v === null || v === undefined) return '';
+    var s = String(v);
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   }
-  function sortedRows(list) {
-    var key = state.sort;
-    return list.slice().sort(function (a, b) {
-      var av, bv;
-      if (key === 'name') { av = a.name.toLowerCase(); bv = b.name.toLowerCase(); }
-      else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
-      else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
-      else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
-      else { av = a.implied_value_usd; bv = b.implied_value_usd; }
-      if (av < bv) return -state.dir;
-      if (av > bv) return state.dir;
-      return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
+  function exportRows(list) {
+    var head = ['slug', 'name', 'category', 'chains', 'tvl_usd', 'change_7d', 'age_days', 'mcap_usd', 'rank',
+      'calibrated_implied_fdv', 'sandbox_implied_fdv', 'multiple_applied', 'snapshot_sha256', 'as_of', 'model_version'];
+    var lines = [head.join(',')];
+    list.forEach(function (v) {
+      var r = v.row;
+      lines.push([
+        csvCell(r.slug), csvCell(r.name), csvCell(r.category), csvCell((r.chains || []).join(';')),
+        csvCell(r.tvl_usd), csvCell(r.change_7d), csvCell(r.age_days), csvCell(r.mcap_usd),
+        csvCell(v.isLive ? '' : r.rank), csvCell(v.implied), csvCell(v.implied),
+        csvCell(v.isLive ? '' : BASELINE_MODEL.calibrated_multiple),
+        csvCell(DATA.integrity.snapshot_sha256), csvCell(DATA.as_of), csvCell(DATA.model_version)
+      ].join(','));
     });
+    return '\ufeff' + lines.join('\r\n') + '\r\n';
   }
+  function auditJson(vm) {
+    return JSON.stringify({
+      generated_at: new Date().toISOString(),
+      model_version: DATA.model_version,
+      model: BASELINE_MODEL,
+      calibration: DATA.calibration,
+      integrity: DATA.integrity,
+      filters: {
+        q: APP_STATE.q, category: APP_STATE.category, chains: Array.from(APP_STATE.chains),
+        tab: APP_STATE.tab, pinned_only: APP_STATE.pinnedOnly, pins: Array.from(APP_STATE.pins)
+      },
+      shown: vm.shown, total: vm.total, filtered_tvl_usd: vm.filteredTvl, total_tvl_usd: vm.totalTvl,
+      rows: vm.view.map(function (v) {
+        return {
+          slug: v.row.slug, name: v.row.name, category: v.row.category, chains: v.row.chains,
+          tvl_usd: v.row.tvl_usd, change_7d: v.row.change_7d, age_days: v.row.age_days,
+          rank: v.isLive ? null : v.row.rank,
+          calibrated_implied_fdv: v.implied, sandbox_implied_fdv: v.implied,
+          multiple_applied: v.isLive ? null : BASELINE_MODEL.calibrated_multiple,
+          snapshot_sha256: DATA.integrity.snapshot_sha256
+        };
+      })
+    }, null, 2) + '\n';
+  }
+  function download(name, text, type) {
+    try {
+      var blob = new Blob([text], { type: type });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      return true;
+    } catch (e) { return false; }
+  }
+  function setExportStatus(msg) { if (exportStatus) exportStatus.textContent = msg; }
 
   function header() {
+    var themes = el('div', { class: 'themes', role: 'group', 'aria-label': 'Theme' });
+    ['paper', 'obsidian', 'terminal'].forEach(function (t) {
+      themes.appendChild(el('button', {
+        type: 'button', 'aria-pressed': APP_STATE.theme === t ? 'true' : 'false',
+        text: t.charAt(0).toUpperCase() + t.slice(1),
+        onclick: function () { setTheme(t); }
+      }));
+    });
     return el('header', { class: 'top' },
       el('div', { class: 'brand' }, el('span', { class: 'mark' }), el('span', { class: 'brand-name', text: 'Token Radar' })),
       el('div', { class: 'top-meta' },
         el('span', { text: 'Snapshot ' + DATA.as_of }),
         el('span', { text: 'DefiLlama protocol index' }),
         el('span', { text: DATA.model_version + ' model' })
-      )
+      ),
+      themes
     );
   }
 
@@ -256,54 +424,183 @@
     );
   }
 
-  function controls() {
+  function chainChip(chain, count, active) {
+    var b = el('button', { type: 'button', class: 'chip', 'aria-pressed': active ? 'true' : 'false' },
+      el('span', { text: chain }), el('span', { class: 'n', text: String(count) }));
+    b.addEventListener('click', function () {
+      if (APP_STATE.chains.has(chain)) APP_STATE.chains.delete(chain);
+      else APP_STATE.chains.add(chain);
+      writeHash();
+      render();
+    });
+    return b;
+  }
+  function chainRow(vm) {
+    var sorted = Array.from(vm.chains.entries()).sort(function (a, b) { return b[1] - a[1] || (a[0] < b[0] ? -1 : 1); });
+    var top = sorted.slice(0, 8).map(function (e) { return e[0]; });
+    var rest = sorted.slice(8).map(function (e) { return e[0]; });
+    var wrap = el('div', { class: 'chips' });
+    Array.from(APP_STATE.chains).forEach(function (c) {
+      wrap.appendChild(chainChip(c, vm.chains.get(c) || 0, true));
+    });
+    top.forEach(function (c) {
+      if (!APP_STATE.chains.has(c)) wrap.appendChild(chainChip(c, vm.chains.get(c) || 0, false));
+    });
+    if (rest.length) {
+      var more = el('select', { 'aria-label': 'More chains' }, el('option', { value: '', text: 'More chains…' }));
+      rest.forEach(function (c) {
+        if (!APP_STATE.chains.has(c)) more.appendChild(el('option', { value: c, text: c + ' (' + (vm.chains.get(c) || 0) + ')' }));
+      });
+      more.addEventListener('change', function () {
+        if (more.value) { APP_STATE.chains.add(more.value); writeHash(); render(); }
+      });
+      wrap.appendChild(more);
+    }
+    if (APP_STATE.chains.size) {
+      wrap.appendChild(el('button', {
+        type: 'button', class: 'button', text: 'Clear chains',
+        onclick: function () { APP_STATE.chains.clear(); writeHash(); render(); }
+      }));
+    }
+    return el('div', { class: 'chain-row' },
+      el('span', { class: 'sub', text: 'Chains (' + vm.chains.size + ' in this view)' }), wrap);
+  }
+
+  function exportRow(vm) {
+    var status = el('span', { class: 'sub export-status', text: '' });
+    exportStatus = status;
+    return el('div', { class: 'exports' },
+      el('span', { class: 'sub', text: 'Export' }),
+      el('button', {
+        type: 'button', class: 'button', text: 'Filtered CSV',
+        onclick: function () {
+          var ok = download('token-radar-filtered.csv', exportRows(vm.view), 'text/csv;charset=utf-8');
+          setExportStatus(ok ? 'Exported ' + vm.shown + ' filtered rows.' : 'Export failed in this browser.');
+        }
+      }),
+      el('button', {
+        type: 'button', class: 'button', text: 'Full board CSV',
+        onclick: function () {
+          var all = DATA.rows.map(function (r) { return { row: r, implied: impliedOf(r, BASELINE_MODEL), isLive: false }; })
+            .concat(DATA.live.map(function (r) { return { row: r, implied: null, isLive: true }; }));
+          var ok = download('token-radar-board.csv', exportRows(all), 'text/csv;charset=utf-8');
+          setExportStatus(ok ? 'Exported the full board: 178 pre-token + 24 live rows.' : 'Export failed in this browser.');
+        }
+      }),
+      el('button', {
+        type: 'button', class: 'button', text: 'Audit JSON',
+        onclick: function () {
+          var ok = download('token-radar-audit.json', auditJson(vm), 'application/json;charset=utf-8');
+          setExportStatus(ok ? 'Exported the audit record for this view.' : 'Export failed in this browser.');
+        }
+      }),
+      status
+    );
+  }
+
+  function controls(vm) {
     var categories = Array.from(new Set(DATA.rows.map(function (r) { return r.category || 'Other'; }))).sort();
-    var search = el('input', { type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: state.q, 'aria-label': 'Search the board' });
-    search.addEventListener('input', function () { state.q = search.value; writeHash(); render(); });
+    var search = el('input', { type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: APP_STATE.q, 'aria-label': 'Search the board' });
+    search.addEventListener('input', function () { APP_STATE.q = search.value; writeHash(); render(); });
     var select = el('select', { id: 'category', 'aria-label': 'Filter by category' },
       el('option', { value: 'all', text: 'All categories' }),
-      categories.map(function (c) { return el('option', { value: c, text: c, selected: c === state.category ? 'selected' : null }); })
+      categories.map(function (c) { return el('option', { value: c, text: c, selected: c === APP_STATE.category ? 'selected' : null }); })
     );
-    select.addEventListener('change', function () { state.category = select.value; writeHash(); render(); });
-    var pre = el('button', { type: 'button', 'aria-pressed': state.tab === 'pre-token' ? 'true' : 'false', text: 'Pre-token', onclick: function () { state.tab = 'pre-token'; render(); } });
-    var live = el('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live token', onclick: function () { state.tab = 'live'; render(); } });
-    return el('div', { class: 'controls' },
-      el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), search),
-      el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), select),
-      el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Token status' }), el('div', { class: 'tabs' }, pre, live)),
-      el('span', { class: 'count', text: state.tab === 'pre-token' ? rows().length + ' rows shown' : DATA.live.length + ' live-token protocols' })
+    select.addEventListener('change', function () { APP_STATE.category = select.value; writeHash(); render(); });
+    var pre = el('button', { type: 'button', 'aria-pressed': APP_STATE.tab === 'pre-token' ? 'true' : 'false', text: 'Pre-token', onclick: function () { APP_STATE.tab = 'pre-token'; render(); } });
+    var live = el('button', { type: 'button', 'aria-pressed': APP_STATE.tab === 'live' ? 'true' : 'false', text: 'Live token', onclick: function () { APP_STATE.tab = 'live'; render(); } });
+    var pinnedOnly = el('button', {
+      type: 'button', 'aria-pressed': APP_STATE.pinnedOnly ? 'true' : 'false',
+      text: 'Pinned only (' + APP_STATE.pins.size + ')',
+      onclick: function () { APP_STATE.pinnedOnly = !APP_STATE.pinnedOnly; writeHash(); render(); }
+    });
+    var countText = vm.isLive
+      ? vm.shown + ' of ' + vm.total + ' live-token protocols · TVL ' + fmtUsd(vm.filteredTvl) + ' of ' + fmtUsd(vm.totalTvl)
+      : vm.shown + ' of ' + vm.total + ' rows · TVL ' + fmtUsd(vm.filteredTvl) + ' of ' + fmtUsd(vm.totalTvl);
+    return el('div', { class: 'controls-wrap' },
+      el('div', { class: 'controls' },
+        el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), search),
+        el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), select),
+        el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Token status' }), el('div', { class: 'tabs' }, pre, live, pinnedOnly)),
+        el('span', { class: 'count', text: countText })
+      ),
+      chainRow(vm),
+      exportRow(vm)
+    );
+  }
+
+  function pinnedSection(vm) {
+    var list = el('div', { class: 'pinned-list' });
+    vm.pinned.forEach(function (v) {
+      var r = v.row;
+      list.appendChild(el('div', { class: 'pinned-row' },
+        el('button', {
+          type: 'button', class: 'pinned-name',
+          onclick: function () { openDetail(r.slug); }
+        },
+          el('b', { text: '#' + r.rank + ' ' + r.name }),
+          el('span', { class: 'sub', text: (r.category || 'Other') + ' · ' + fmtUsd(v.implied) })),
+        el('button', {
+          type: 'button', class: 'button', text: 'Unpin',
+          onclick: function (e) { e.stopPropagation(); togglePin(r.slug); }
+        })
+      ));
+    });
+    return el('section', { class: 'panel pinned', 'aria-label': 'Pinned protocols' },
+      el('div', { class: 'pinned-head' },
+        el('h2', { text: 'Pinned (' + vm.pinned.length + ')' }),
+        el('span', { class: 'sub', text: 'Pinned rows stay here when filters change.' })),
+      list
     );
   }
 
   function sortHeader(key, label) {
     return el('th', { scope: 'col' },
-      el('button', { type: 'button', onclick: function () { if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = -1; } render(); } },
+      el('button', { type: 'button', onclick: function () { if (APP_STATE.sort === key) APP_STATE.dir = -APP_STATE.dir; else { APP_STATE.sort = key; APP_STATE.dir = -1; } render(); } },
         label,
-        state.sort === key ? el('span', { 'aria-hidden': 'true', text: state.dir < 0 ? ' v' : ' ^' }) : null
+        APP_STATE.sort === key ? el('span', { 'aria-hidden': 'true', text: APP_STATE.dir < 0 ? ' v' : ' ^' }) : null
       )
     );
   }
 
-  function boardTable() {
-    var list = sortedRows(rows());
-    if (list.length === 0) {
+  function pinCell(r) {
+    var pinned = APP_STATE.pins.has(r.slug);
+    var b = el('button', {
+      type: 'button', class: 'pin-btn', 'aria-pressed': pinned ? 'true' : 'false',
+      'aria-label': (pinned ? 'Unpin ' : 'Pin ') + r.name, text: pinned ? 'Pinned' : 'Pin',
+      onclick: function (e) { e.stopPropagation(); togglePin(r.slug); },
+      onkeydown: function (e) { e.stopPropagation(); }
+    });
+    return el('td', null, b);
+  }
+
+  function boardTable(vm) {
+    if (vm.view.length === 0) {
       return el('div', { class: 'panel' }, el('div', { class: 'empty' },
         el('h2', { text: 'No protocol matches that filter' }),
-        el('p', { text: 'Clear the search or pick another category to see the board again.' }),
-        el('button', { class: 'button primary', type: 'button', text: 'Clear filters', onclick: function () { state.q = ''; state.category = 'all'; writeHash(); render(); } })
+        el('p', { text: 'Clear the search, chains or category to see the board again.' }),
+        el('button', {
+          class: 'button primary', type: 'button', text: 'Clear filters',
+          onclick: function () {
+            APP_STATE.q = ''; APP_STATE.category = 'all'; APP_STATE.chains.clear(); APP_STATE.pinnedOnly = false;
+            writeHash(); render();
+          }
+        })
       ));
     }
-    var max = list[0].implied_value_usd || 1;
+    var max = vm.view[0].implied || 1;
     var tbody = el('tbody');
-    list.forEach(function (r) {
+    vm.view.forEach(function (v) {
+      var r = v.row;
       var growth = r.change_7d === null ? 'n/a' : fmtPct(r.change_7d);
       var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
       var tr = el('tr', {
-        'data-selected': state.selected === r.slug ? 'true' : 'false',
+        'data-selected': APP_STATE.selected === r.slug ? 'true' : 'false',
         tabindex: '0',
         onclick: function () { openDetail(r.slug); },
         onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } }
       },
+        pinCell(r),
         el('td', { class: 'num', text: String(r.rank) }),
         el('td', null, el('div', { class: 'name' },
           el('b', { text: r.name }),
@@ -313,8 +610,8 @@
         el('td', { class: 'num ' + growthClass, text: growth }),
         el('td', { class: 'num', text: fmtAge(r.age_days) }),
         el('td', null, el('div', { class: 'implied' },
-          el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
-          el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
+          el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((v.implied / max) * 100)) + '%' })),
+          el('span', { class: 'num', text: fmtUsd(v.implied) })
         )),
         el('td', null, el('span', { class: 'status', text: 'no token' }))
       );
@@ -325,6 +622,7 @@
         el('table', null,
           el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Select a row for its model and farm plan.' }),
           el('thead', null, el('tr', null,
+            el('th', { scope: 'col', text: 'Pin' }),
             sortHeader('implied', 'Rank'),
             sortHeader('name', 'Protocol'),
             sortHeader('tvl', 'TVL'),
@@ -339,9 +637,23 @@
     );
   }
 
-  function liveTable() {
+  function liveTable(vm) {
+    if (vm.view.length === 0) {
+      return el('div', { class: 'panel' }, el('div', { class: 'empty' },
+        el('h2', { text: 'No live-token protocol matches that filter' }),
+        el('p', { text: 'Clear the search, chains or category to see the live set again.' }),
+        el('button', {
+          class: 'button primary', type: 'button', text: 'Clear filters',
+          onclick: function () {
+            APP_STATE.q = ''; APP_STATE.category = 'all'; APP_STATE.chains.clear(); APP_STATE.pinnedOnly = false;
+            writeHash(); render();
+          }
+        })
+      ));
+    }
     var tbody = el('tbody');
-    DATA.live.forEach(function (r) {
+    vm.view.forEach(function (v) {
+      var r = v.row;
       tbody.appendChild(el('tr', null,
         el('td', { class: 'num', text: 'live' }),
         el('td', null, el('div', { class: 'name' }, el('b', { text: r.name }), el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') }))),
@@ -376,12 +688,12 @@
   }
 
   var dialog = el('dialog', { class: 'detail', id: 'detail', 'aria-labelledby': 'detail-title' });
-  dialog.addEventListener('close', function () { state.selected = null; writeHash(); });
+  dialog.addEventListener('close', function () { APP_STATE.selected = null; writeHash(); });
 
   function openDetail(slug) {
     var row = DATA.rows.filter(function (r) { return r.slug === slug; })[0];
     if (!row) return;
-    state.selected = slug;
+    APP_STATE.selected = slug;
     writeHash();
     dialog.textContent = '';
     var steps = farmSteps(row);
@@ -417,11 +729,19 @@
         el('div', null, el('span', { text: 'Total time' }), el('b', { class: 'num', text: totals.setupMinutes + ' min setup + ' + totals.hold + ' days hold' })),
         el('p', { class: 'sub', text: 'Capital is a deposit you keep, not a fee. Gas is the only sunk cost: up to $3 for the first transaction, about $' + totals.setupGas + ' to set up, about $2 a week for ' + totals.weeks + ' weeks, plus 10 minutes a week. Totals are summed from the steps below.' })
       ),
-      el('ol', { class: 'steps' }, steps.map(function (s) {
+      el('div', { class: 'weekly-callout' },
+        el('span', { class: 'tag', text: 'Every week · ' + (row.category || 'this protocol') }),
+        el('p', { text: weeklyActionFor(row) }),
+        el('p', { class: 'sub', text: 'About $2 of gas a week, 10 minutes a week, for ' + totals.weeks + ' weeks — this is the step the farm repeats; the other steps happen once.' })
+      ),
+      el('ol', { class: 'steps' }, steps.map(function (s, i) {
         var at = s.indexOf(' Cost: ');
         var action = at >= 0 ? s.slice(0, at) : s;
         var tail = at >= 0 ? s.slice(at + 1) : '';
-        return el('li', null, el('b', { text: action }), el('span', { class: 'cost', text: tail }));
+        var li = el('li', { class: i === 3 ? 'weekly' : '' },
+          el('b', { text: action }), el('span', { class: 'cost', text: tail }));
+        if (i === 3) li.insertBefore(el('span', { class: 'tag', text: 'Weekly' }), li.firstChild);
+        return li;
       }))
     ));
     if (typeof dialog.showModal === 'function') {
@@ -432,21 +752,51 @@
   }
 
   function render() {
+    var hadSearchFocus = document.activeElement && document.activeElement.id === 'q';
+    var vm = computeViewModel(APP_STATE);
     app.textContent = '';
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
     shell.appendChild(integrityStrip());
-    shell.appendChild(controls());
-    shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
-    if (state.tab === 'pre-token') shell.appendChild(modelPanel());
+    if (APP_STATE.tab === 'pre-token' && vm.pinned.length) shell.appendChild(pinnedSection(vm));
+    shell.appendChild(controls(vm));
+    shell.appendChild(APP_STATE.tab === 'pre-token' ? boardTable(vm) : liveTable(vm));
+    if (APP_STATE.tab === 'pre-token') shell.appendChild(modelPanel());
     app.appendChild(shell);
     app.setAttribute('aria-busy', 'false');
     if (!dialog.isConnected) app.appendChild(dialog);
-    if (state.selected) openDetail(state.selected);
+    if (APP_STATE.selected) openDetail(APP_STATE.selected);
+    if (hadSearchFocus) {
+      var q = document.getElementById('q');
+      if (q) { q.focus(); try { q.setSelectionRange(q.value.length, q.value.length); } catch (e) {} }
+    }
   }
 
+  // Test hook: the page's own functions, callable from a test harness. Nothing here
+  // changes the board; it only exposes what the page already computes.
+  window.__RADAR_TEST__ = {
+    version: 'fase3a-s1',
+    state: APP_STATE,
+    baseline: BASELINE_MODEL,
+    computeViewModel: computeViewModel,
+    impliedOf: impliedOf,
+    togglePin: togglePin,
+    setTheme: setTheme,
+    exportRows: exportRows,
+    auditJson: auditJson
+  };
+
+  APP_STATE.pins = loadSet(PIN_KEY);
+  APP_STATE.theme = loadTheme();
+  applyTheme(APP_STATE.theme);
   readHash();
+  var knownSlugs = {};
+  DATA.rows.forEach(function (r) { knownSlugs[r.slug] = true; });
+  APP_STATE.pins.forEach(function (s) { if (!knownSlugs[s]) APP_STATE.pins.delete(s); });
+  var knownChains = {};
+  DATA.rows.concat(DATA.live).forEach(function (r) { (r.chains || []).forEach(function (c) { knownChains[c] = true; }); });
+  APP_STATE.chains.forEach(function (c) { if (!knownChains[c]) APP_STATE.chains.delete(c); });
   render();
   window.addEventListener('keydown', function (e) {
     if (e.key === 'Escape' && dialog.open) dialog.close();
