@@ -26,11 +26,30 @@
     unknown_age_days: DATA.model.unknown_age_days
   });
 
-  // One state. chains/pins are Sets in memory, serialized to the URL hash as comma lists.
+  // S2: the sandbox. Its parameters are the same constants the frozen model uses,
+  // so a scenario is the same formula with different inputs — never a different
+  // formula. SANDBOX_DEFAULTS is the frozen model, verbatim.
+  var SANDBOX_DEFAULTS = Object.freeze({
+    multiple: BASELINE_MODEL.calibrated_multiple,
+    growthWeight: BASELINE_MODEL.growth_weight,
+    maturityFloor: BASELINE_MODEL.maturity_floor,
+    growthFloor: BASELINE_MODEL.growth_floor,
+    growthCap: BASELINE_MODEL.growth_cap,
+    maturityDays: BASELINE_MODEL.maturity_days
+  });
+  // The starter pins: the top 3 pre-token protocols, pre-pinned on a fresh profile
+  // so the pinned section and the farm panel are populated on first load. They are
+  // ordinary pins — clearable, and never applied over stored pins or an explicit
+  // #pin= hash.
+  var STARTER_PINS = ['steakhouse-financial', 'gauntlet', 'veda'];
+
+  // One state. chains/pins/compare are Sets in memory, serialized to the URL hash as comma lists.
   var APP_STATE = {
     q: '', category: 'all', chains: new Set(), tab: 'pre-token',
     sort: 'implied', dir: -1, selected: null,
-    pins: new Set(), pinnedOnly: false, theme: 'paper'
+    pins: new Set(), pinnedOnly: false, theme: 'paper',
+    sandbox: Object.assign({}, SANDBOX_DEFAULTS), compare: new Set(),
+    farmView: 'all', sbAdvanced: false
   };
   var PIN_KEY = 'novel-oscillator-pins';
   var THEME_KEY = 'novel-oscillator-theme';
@@ -49,6 +68,11 @@
   }
   function saveSet(key, set) {
     try { window.localStorage.setItem(key, JSON.stringify(Array.from(set))); } catch (e) {}
+  }
+  // Whether a pin set was ever stored (even an empty one). A stored set means the
+  // user has chosen — clearing all pins must stay cleared, not re-apply starters.
+  function pinsStored() {
+    try { return window.localStorage.getItem(PIN_KEY) !== null; } catch (e) { return false; }
   }
   function loadTheme() {
     try {
@@ -79,12 +103,47 @@
   }
   // The model in one function: the page recomputes a row from the snapshot figures and checks the
   // number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
-  function impliedOf(row, model) {
+  // factorsOf is the model's two multipliers; impliedOf is the same arithmetic as lib/model.ts.
+  function factorsOf(row, model) {
     var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
     var growthMult = 1 + (growth / 100) * model.growth_weight;
     var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
     var maturity = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-    return Math.max(1, Math.round(row.tvl_usd * model.calibrated_multiple * growthMult * maturity));
+    return { growth: growth, growthMult: growthMult, age: age, maturity: maturity };
+  }
+  function impliedOf(row, model) {
+    var f = factorsOf(row, model);
+    return Math.max(1, Math.round(row.tvl_usd * model.calibrated_multiple * f.growthMult * f.maturity));
+  }
+
+  // S2 sandbox helpers. The scenario model is the frozen constants with the sandbox's
+  // inputs swapped in — the formula (impliedOf) is untouched, only its inputs change.
+  // Growth weight and maturity floor sit INSIDE the per-protocol factors, so changing
+  // them moves the ranking non-uniformly; the multiple only rescales dollars.
+  function isSandboxDefault(sb) {
+    return sb.multiple === SANDBOX_DEFAULTS.multiple &&
+      sb.growthWeight === SANDBOX_DEFAULTS.growthWeight &&
+      sb.maturityFloor === SANDBOX_DEFAULTS.maturityFloor &&
+      sb.growthFloor === SANDBOX_DEFAULTS.growthFloor &&
+      sb.growthCap === SANDBOX_DEFAULTS.growthCap &&
+      sb.maturityDays === SANDBOX_DEFAULTS.maturityDays;
+  }
+  function sandboxModel(sb) {
+    return {
+      calibrated_multiple: sb.multiple,
+      growth_weight: sb.growthWeight,
+      growth_floor: sb.growthFloor,
+      growth_cap: sb.growthCap,
+      maturity_floor: sb.maturityFloor,
+      maturity_range: BASELINE_MODEL.maturity_range,
+      maturity_days: sb.maturityDays,
+      unknown_age_days: BASELINE_MODEL.unknown_age_days
+    };
+  }
+  function clampNum(v, lo, hi, fallback) {
+    var n = Number(v);
+    if (!isFinite(n)) return fallback;
+    return Math.min(hi, Math.max(lo, n));
   }
 
   function el(tag, attrs) {
@@ -217,6 +276,21 @@
     });
     return counts;
   }
+  function rowPassesFilters(r, state) {
+    if (state.category !== 'all' && r.category !== state.category) return false;
+    if (state.chains.size) {
+      var hit = false;
+      for (var i = 0; i < (r.chains || []).length; i++) if (state.chains.has(r.chains[i])) { hit = true; break; }
+      if (!hit) return false;
+    }
+    if (state.pinnedOnly && !state.pins.has(r.slug)) return false;
+    var q = state.q.trim().toLowerCase();
+    if (q) {
+      var hay = [r.name, r.slug, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase();
+      if (hay.indexOf(q) < 0) return false;
+    }
+    return true;
+  }
   function compareView(a, b) {
     var key = APP_STATE.sort, av, bv;
     if (key === 'name') { av = a.row.name.toLowerCase(); bv = b.row.name.toLowerCase(); }
@@ -231,34 +305,95 @@
   function computeViewModel(state) {
     var isLive = state.tab === 'live';
     var source = isLive ? DATA.live : DATA.rows;
-    var q = state.q.trim().toLowerCase();
+    var sbActive = !isSandboxDefault(state.sandbox);
+    var sbModel = sbActive ? sandboxModel(state.sandbox) : null;
+    // The global ranking: every pre-token row scored by the active (scenario or
+    // baseline) parameters, sorted by implied value desc, slug asc — the same
+    // tie-break buildRadar uses, so on defaults simRank === the board's rank.
+    // On defaults implied is the board's own number (IEEE-754 identity via the
+    // explicit branch), never a recompute through a different path.
+    var ranked = DATA.rows.map(function (r) {
+      var base = r.implied_value_usd;
+      var implied = sbActive ? impliedOf(r, sbModel) : base;
+      return { row: r, base: base, implied: implied, baseRank: r.rank, simRank: 0, rankDelta: 0 };
+    });
+    ranked.sort(function (a, b) { return b.implied - a.implied || (a.row.slug < b.row.slug ? -1 : a.row.slug > b.row.slug ? 1 : 0); });
+    var bySlug = {};
+    ranked.forEach(function (v, i) {
+      v.simRank = i + 1;
+      v.rankDelta = v.baseRank - v.simRank;
+      bySlug[v.row.slug] = v;
+    });
+    var dTotal = 0, moved = 0, movedUp = 0, movedDown = 0;
+    ranked.forEach(function (v) {
+      dTotal += v.implied - v.base;
+      if (v.rankDelta > 0) movedUp++;
+      else if (v.rankDelta < 0) movedDown++;
+      if (Math.abs(v.rankDelta) > 10) moved++;
+    });
+    var topMovers = ranked.filter(function (v) { return v.rankDelta !== 0; })
+      .sort(function (a, b) { return Math.abs(b.rankDelta) - Math.abs(a.rankDelta) || (a.row.slug < b.row.slug ? -1 : 1); })
+      .slice(0, 3);
     var view = [];
     var filteredTvl = 0;
     var totalTvl = 0;
     source.forEach(function (r) { totalTvl += r.tvl_usd; });
     source.forEach(function (r) {
-      if (state.category !== 'all' && r.category !== state.category) return;
-      if (state.chains.size) {
-        var hit = false;
-        for (var i = 0; i < (r.chains || []).length; i++) if (state.chains.has(r.chains[i])) { hit = true; break; }
-        if (!hit) return;
-      }
-      if (state.pinnedOnly && !state.pins.has(r.slug)) return;
-      if (q) {
-        var hay = [r.name, r.slug, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase();
-        if (hay.indexOf(q) < 0) return;
-      }
+      if (!rowPassesFilters(r, state)) return;
       filteredTvl += r.tvl_usd;
-      view.push({ row: r, implied: isLive ? null : impliedOf(r, BASELINE_MODEL), isLive: isLive });
+      if (isLive) view.push({ row: r, implied: null, base: null, simRank: null, rankDelta: null, isLive: true });
+      else {
+        var rv = bySlug[r.slug];
+        view.push({ row: r, implied: rv.implied, base: rv.base, simRank: rv.simRank, rankDelta: rv.rankDelta, isLive: false });
+      }
     });
     if (!isLive) view.sort(compareView);
     var pinned = DATA.rows.filter(function (r) { return state.pins.has(r.slug); })
-      .map(function (r) { return { row: r, implied: impliedOf(r, BASELINE_MODEL), isLive: false }; })
+      .map(function (r) { var rv = bySlug[r.slug]; return { row: r, implied: rv.implied, base: rv.base, simRank: rv.simRank, rankDelta: rv.rankDelta, isLive: false }; })
       .sort(function (a, b) { return b.implied - a.implied; });
+    // Compare: resolved against the canonical ranking, in rank order, so a selection
+    // survives filter changes and follows the sandbox live.
+    var compareRows = [];
+    state.compare.forEach(function (slug) { if (bySlug[slug]) compareRows.push(bySlug[slug]); });
+    compareRows.sort(function (a, b) { return a.simRank - b.simRank; });
+    // Farm: the pinned set is the only source. 'all' covers the 178-row board;
+    // 'pinned' covers the pinned rows that pass the current filters.
+    var farmSet = [];
+    var farmHidden = 0;
+    var farmHiddenByChain = 0;
+    if (state.farmView === 'pinned') {
+      var viewSlugs = {};
+      view.forEach(function (v) { viewSlugs[v.row.slug] = true; });
+      DATA.rows.forEach(function (r) {
+        if (!state.pins.has(r.slug)) return;
+        if (viewSlugs[r.slug]) farmSet.push(bySlug[r.slug]);
+        else {
+          farmHidden++;
+          if (state.chains.size && !(r.chains || []).some(function (c) { return state.chains.has(c); })) farmHiddenByChain++;
+        }
+      });
+    } else {
+      farmSet = ranked.slice();
+    }
+    var farmSum = { capital: 0, gas: 0, setupMinutes: 0, weeklyMinutes: 0, implied: 0, count: farmSet.length };
+    farmSet.forEach(function (v) {
+      var t = farmTotals(v.row);
+      farmSum.capital += t.capital;
+      farmSum.gas += t.gas;
+      farmSum.setupMinutes += t.setupMinutes;
+      farmSum.weeklyMinutes += t.weeklyMinutes;
+      farmSum.implied += v.implied;
+    });
     return {
       isLive: isLive, view: view, shown: view.length, total: source.length,
       filteredTvl: filteredTvl, totalTvl: totalTvl,
-      chains: chainCounts(source), pinned: pinned
+      chains: chainCounts(source), pinned: pinned,
+      sandbox: {
+        active: sbActive, dTotal: dTotal, moved: moved, movedUp: movedUp, movedDown: movedDown,
+        topMovers: topMovers, model: sbActive ? sbModel : BASELINE_MODEL
+      },
+      ranked: ranked, compareRows: compareRows,
+      farm: { mode: state.farmView, set: farmSet, hidden: farmHidden, hiddenByChain: farmHiddenByChain, totals: farmSum }
     };
   }
 
@@ -268,6 +403,112 @@
     saveSet(PIN_KEY, APP_STATE.pins);
     writeHash();
     render();
+  }
+
+  // ----- S2 actions: compare, sandbox, farm view. The toast lives outside the
+  // re-rendered shell (created once at boot), so a render mid-toast never kills it.
+  var toastTimer = null;
+  function showToast(msg) {
+    var t = document.getElementById('toast');
+    if (!t) return;
+    t.textContent = msg;
+    t.setAttribute('data-show', 'true');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.removeAttribute('data-show'); }, 3000);
+  }
+  function toggleCompare(slug) {
+    if (APP_STATE.compare.has(slug)) APP_STATE.compare.delete(slug);
+    else if (APP_STATE.compare.size >= 4) {
+      showToast('Compare holds 4 protocols — remove one to add another.');
+      return;
+    } else APP_STATE.compare.add(slug);
+    writeHash();
+    render();
+  }
+  function compareTop3() {
+    var vm = computeViewModel(APP_STATE);
+    var top = vm.ranked.filter(function (v) { return rowPassesFilters(v.row, APP_STATE); }).slice(0, 3);
+    APP_STATE.compare = new Set(top.map(function (v) { return v.row.slug; }));
+    writeHash();
+    render();
+  }
+  function clearCompare() {
+    APP_STATE.compare.clear();
+    writeHash();
+    render();
+  }
+  function setSandboxParam(key, value) {
+    APP_STATE.sandbox[key] = value;
+    // Deliberately no writeHash: the sandbox is never persisted — a fresh load is
+    // always the frozen model. A #sb= hash is read on load for explicitly shared
+    // views only.
+  }
+  function applySandboxPreset(name) {
+    if (name === 'conservative') APP_STATE.sandbox = { multiple: 0.15, growthWeight: 0.5, maturityFloor: 0.6, growthFloor: -60, growthCap: 120, maturityDays: 1095 };
+    else if (name === 'bull') APP_STATE.sandbox = { multiple: 0.38, growthWeight: 0.5, maturityFloor: 0.6, growthFloor: -60, growthCap: 120, maturityDays: 1095 };
+    else APP_STATE.sandbox = Object.assign({}, SANDBOX_DEFAULTS); // 'calibrated' and 'reset'
+    render();
+  }
+  function setFarmView(mode) {
+    APP_STATE.farmView = mode;
+    render();
+  }
+  // During a slider drag, update state + the live readout without rebuilding the
+  // page: rebuilding would destroy the slider mid-drag. The full render happens
+  // on 'change' (release), which restores focus to the control.
+  var focusAfterRender = null;
+  function onSandboxInput(key, value, controlId) {
+    setSandboxParam(key, value);
+    var vm = computeViewModel(APP_STATE);
+    updateSandboxReadout(vm);
+    var num = document.getElementById(controlId + '-num');
+    if (num) num.value = String(value);
+    var range = document.getElementById(controlId);
+    if (range && range !== document.activeElement) range.value = String(value);
+  }
+  function onSandboxChange(controlId) {
+    focusAfterRender = controlId;
+    render();
+  }
+  function sandboxReadoutText(vm) {
+    var sb = vm.sandbox;
+    if (!sb.active) return 'Baseline · multiple 0.2460 · n=119';
+    var parts = [];
+    var sign = sb.dTotal >= 0 ? '+' : '−';
+    parts.push('Δ ' + sign + fmtUsd(Math.abs(sb.dTotal)) + ' total');
+    parts.push(sb.moved + ' moved >10' + (sb.moved ? ' (' + sb.movedUp + '↑ ' + sb.movedDown + '↓)' : ''));
+    if (sb.topMovers.length) {
+      var t = sb.topMovers[0];
+      parts.push('top ' + t.row.name + ' ' + (t.rankDelta > 0 ? '▲' : '▼') + Math.abs(t.rankDelta));
+    }
+    // Note: when only M changed, "0 moved" already says ranks didn't move, and
+    // every row shows its frozen value beside the scenario value — the readout
+    // stays short so it fits the single-row ribbon.
+    return parts.join(' · ');
+  }
+  function updateSandboxReadout(vm) {
+    var node = document.getElementById('sb-readout');
+    if (node) node.textContent = sandboxReadoutText(vm);
+  }
+  // The live parity check: the frozen model recomputed for all 178 board rows must
+  // equal the numbers board.json carries, in the same rank order. This is what the
+  // page itself can verify — the other 556 snapshot protocols are not in data.js,
+  // so the chip honestly reports the 178 board rows, not 758.
+  function parityCheck() {
+    var bad = 0;
+    DATA.rows.forEach(function (r) {
+      if (impliedOf(r, BASELINE_MODEL) !== r.implied_value_usd) bad++;
+    });
+    var sorted = DATA.rows.slice().sort(function (a, b) { return b.implied_value_usd - a.implied_value_usd || (a.slug < b.slug ? -1 : 1); });
+    var orderOk = true;
+    sorted.forEach(function (r, i) { if (r.rank !== i + 1) orderOk = false; });
+    return { bad: bad, orderOk: orderOk, n: DATA.rows.length };
+  }
+  function parityText() {
+    var p = parityCheck();
+    return p.bad === 0 && p.orderOk
+      ? 'Parity ✓ ' + p.n + '/' + p.n + ' board rows identical on defaults'
+      : 'Parity ✗ ' + p.bad + ' rows differ — do not trust the board';
   }
 
   function readHash() {
@@ -280,6 +521,18 @@
     if (params.get('chain')) params.get('chain').split(',').forEach(function (c) { if (c) APP_STATE.chains.add(c); });
     if (params.get('pin')) params.get('pin').split(',').forEach(function (s) { if (s) APP_STATE.pins.add(s); });
     if (params.get('pinned') === '1') APP_STATE.pinnedOnly = true;
+    if (params.get('cmp')) params.get('cmp').split(',').forEach(function (s) { if (s) APP_STATE.compare.add(s); });
+    // #sb= is read-only shared state (multiple,growthWeight,maturityFloor,growthFloor,
+    // growthCap,maturityDays). It is never written by the page: a fresh load is the
+    // frozen model unless someone explicitly shares a scenario link.
+    if (params.get('sb')) {
+      var parts = params.get('sb').split(',');
+      var keys = ['multiple', 'growthWeight', 'maturityFloor', 'growthFloor', 'growthCap', 'maturityDays'];
+      var limits = [[0.10, 0.60], [0, 1], [0.4, 0.8], [-100, 0], [0, 200], [365, 2190]];
+      parts.forEach(function (p, i) {
+        if (i < keys.length) APP_STATE.sandbox[keys[i]] = clampNum(p, limits[i][0], limits[i][1], APP_STATE.sandbox[keys[i]]);
+      });
+    }
   }
   function writeHash() {
     var params = new URLSearchParams();
@@ -288,6 +541,7 @@
     if (APP_STATE.chains.size) params.set('chain', Array.from(APP_STATE.chains).join(','));
     if (APP_STATE.pins.size) params.set('pin', Array.from(APP_STATE.pins).join(','));
     if (APP_STATE.pinnedOnly) params.set('pinned', '1');
+    if (APP_STATE.compare.size) params.set('cmp', Array.from(APP_STATE.compare).join(','));
     if (APP_STATE.selected) params.set('p', APP_STATE.selected);
     var next = params.toString();
     if (next) window.history.replaceState(null, '', '#' + next);
@@ -303,17 +557,20 @@
     var s = String(v);
     return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   }
-  function exportRows(list) {
+  function exportRows(list, active) {
+    var multiple = active && active.multiple !== undefined ? active.multiple : BASELINE_MODEL.calibrated_multiple;
+    var sbFlag = active && active.active ? '1' : '0';
     var head = ['slug', 'name', 'category', 'chains', 'tvl_usd', 'change_7d', 'age_days', 'mcap_usd', 'rank',
-      'calibrated_implied_fdv', 'sandbox_implied_fdv', 'multiple_applied', 'snapshot_sha256', 'as_of', 'model_version'];
+      'calibrated_implied_fdv', 'sandbox_implied_fdv', 'multiple_applied', 'sandbox_active', 'snapshot_sha256', 'as_of', 'model_version'];
     var lines = [head.join(',')];
     list.forEach(function (v) {
       var r = v.row;
+      var calibrated = (v.base !== undefined && v.base !== null) ? v.base : v.implied;
       lines.push([
         csvCell(r.slug), csvCell(r.name), csvCell(r.category), csvCell((r.chains || []).join(';')),
         csvCell(r.tvl_usd), csvCell(r.change_7d), csvCell(r.age_days), csvCell(r.mcap_usd),
-        csvCell(v.isLive ? '' : r.rank), csvCell(v.implied), csvCell(v.implied),
-        csvCell(v.isLive ? '' : BASELINE_MODEL.calibrated_multiple),
+        csvCell(v.isLive ? '' : r.rank), csvCell(calibrated), csvCell(v.implied),
+        csvCell(v.isLive ? '' : multiple), csvCell(v.isLive ? '' : sbFlag),
         csvCell(DATA.integrity.snapshot_sha256), csvCell(DATA.as_of), csvCell(DATA.model_version)
       ].join(','));
     });
@@ -324,11 +581,21 @@
       generated_at: new Date().toISOString(),
       model_version: DATA.model_version,
       model: BASELINE_MODEL,
+      sandbox: {
+        active: vm.sandbox.active,
+        multiple: APP_STATE.sandbox.multiple,
+        growth_weight: APP_STATE.sandbox.growthWeight,
+        maturity_floor: APP_STATE.sandbox.maturityFloor,
+        growth_floor: APP_STATE.sandbox.growthFloor,
+        growth_cap: APP_STATE.sandbox.growthCap,
+        maturity_days: APP_STATE.sandbox.maturityDays
+      },
       calibration: DATA.calibration,
       integrity: DATA.integrity,
       filters: {
         q: APP_STATE.q, category: APP_STATE.category, chains: Array.from(APP_STATE.chains),
-        tab: APP_STATE.tab, pinned_only: APP_STATE.pinnedOnly, pins: Array.from(APP_STATE.pins)
+        tab: APP_STATE.tab, pinned_only: APP_STATE.pinnedOnly, pins: Array.from(APP_STATE.pins),
+        compare: Array.from(APP_STATE.compare), farm_view: APP_STATE.farmView
       },
       shown: vm.shown, total: vm.total, filtered_tvl_usd: vm.filteredTvl, total_tvl_usd: vm.totalTvl,
       rows: vm.view.map(function (v) {
@@ -336,8 +603,9 @@
           slug: v.row.slug, name: v.row.name, category: v.row.category, chains: v.row.chains,
           tvl_usd: v.row.tvl_usd, change_7d: v.row.change_7d, age_days: v.row.age_days,
           rank: v.isLive ? null : v.row.rank,
-          calibrated_implied_fdv: v.implied, sandbox_implied_fdv: v.implied,
-          multiple_applied: v.isLive ? null : BASELINE_MODEL.calibrated_multiple,
+          calibrated_implied_fdv: v.base, sandbox_implied_fdv: v.implied,
+          multiple_applied: v.isLive ? null : APP_STATE.sandbox.multiple,
+          sandbox_active: v.isLive ? null : vm.sandbox.active,
           snapshot_sha256: DATA.integrity.snapshot_sha256
         };
       })
@@ -419,7 +687,10 @@
           el('b', { class: 'num', text: 'Multiple ' + m.calibrated_multiple.toFixed(4) + ' — median mcap / TVL over n=' + cal.n + ' live non-CEX protocols with a market cap (CEX excluded; all-live median ' + cal.all_live_median + '; aggregate ' + cal.aggregate + ')' })),
         el('div', { class: 'integrity-item' },
           el('span', { text: 'Hold-out error' }),
-          el('b', { class: 'num', text: 'Median miss x' + m.holdout_median_miss_a + ' / x' + m.holdout_median_miss_b + ' (both splits), p75 x' + m.holdout_p75_miss_a + ' — implied value is a ranking device, not a price' }))
+          el('b', { class: 'num', text: 'Median miss x' + m.holdout_median_miss_a + ' / x' + m.holdout_median_miss_b + ' (both splits), p75 x' + m.holdout_p75_miss_a + ' — implied value is a ranking device, not a price' })),
+        el('div', { class: 'integrity-item' },
+          el('span', { text: 'Model parity (live check)' }),
+          el('b', { class: 'num', text: parityText() }))
       )
     );
   }
@@ -474,16 +745,17 @@
       el('button', {
         type: 'button', class: 'button', text: 'Filtered CSV',
         onclick: function () {
-          var ok = download('token-radar-filtered.csv', exportRows(vm.view), 'text/csv;charset=utf-8');
+          var ok = download('token-radar-filtered.csv', exportRows(vm.view, { multiple: APP_STATE.sandbox.multiple, active: vm.sandbox.active }), 'text/csv;charset=utf-8');
           setExportStatus(ok ? 'Exported ' + vm.shown + ' filtered rows.' : 'Export failed in this browser.');
         }
       }),
       el('button', {
         type: 'button', class: 'button', text: 'Full board CSV',
         onclick: function () {
-          var all = DATA.rows.map(function (r) { return { row: r, implied: impliedOf(r, BASELINE_MODEL), isLive: false }; })
-            .concat(DATA.live.map(function (r) { return { row: r, implied: null, isLive: true }; }));
-          var ok = download('token-radar-board.csv', exportRows(all), 'text/csv;charset=utf-8');
+          var active = vm.sandbox.active ? sandboxModel(APP_STATE.sandbox) : BASELINE_MODEL;
+          var all = DATA.rows.map(function (r) { return { row: r, base: r.implied_value_usd, implied: impliedOf(r, active), isLive: false }; })
+            .concat(DATA.live.map(function (r) { return { row: r, base: null, implied: null, isLive: true }; }));
+          var ok = download('token-radar-board.csv', exportRows(all, { multiple: APP_STATE.sandbox.multiple, active: vm.sandbox.active }), 'text/csv;charset=utf-8');
           setExportStatus(ok ? 'Exported the full board: 178 pre-token + 24 live rows.' : 'Export failed in this browser.');
         }
       }),
@@ -522,6 +794,7 @@
         el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), search),
         el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), select),
         el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Token status' }), el('div', { class: 'tabs' }, pre, live, pinnedOnly)),
+        vm.isLive ? null : el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Compare' }), el('button', { type: 'button', class: 'button primary', text: 'Compare Top 3', onclick: compareTop3 })),
         el('span', { class: 'count', text: countText })
       ),
       chainRow(vm),
@@ -539,7 +812,7 @@
           onclick: function () { openDetail(r.slug); }
         },
           el('b', { text: '#' + r.rank + ' ' + r.name }),
-          el('span', { class: 'sub', text: (r.category || 'Other') + ' · ' + fmtUsd(v.implied) })),
+          el('span', { class: 'sub', text: (r.category || 'Other') + ' · ' + fmtUsd(v.implied) + (vm.sandbox.active ? ' · Δ ' + fmtPct((v.implied - v.base) / v.base * 100) : '') })),
         el('button', {
           type: 'button', class: 'button', text: 'Unpin',
           onclick: function (e) { e.stopPropagation(); togglePin(r.slug); }
@@ -552,6 +825,285 @@
         el('span', { class: 'sub', text: 'Pinned rows stay here when filters change.' })),
       list
     );
+  }
+
+  // ----- S2: the sandbox ribbon. One compact row, open by default; the clamp bounds
+  // and age cap live in a collapsed Advanced row. Sliders update the live readout
+  // while dragging (no rebuild); the full render happens on release.
+  function sbControl(key, label, min, max, step) {
+    var id = 'sb-' + key;
+    var val = APP_STATE.sandbox[key];
+    var range = el('input', { type: 'range', id: id, min: String(min), max: String(max), step: String(step), value: String(val), 'aria-label': label });
+    range.addEventListener('input', function () { onSandboxInput(key, Number(range.value), id); });
+    range.addEventListener('change', function () { onSandboxChange(id); });
+    var num = el('input', { type: 'number', id: id + '-num', min: String(min), max: String(max), step: String(step), value: String(val), 'aria-label': label + ' (exact value)' });
+    num.addEventListener('input', function () {
+      var n = Number(num.value);
+      if (num.value !== '' && isFinite(n) && n >= min && n <= max) onSandboxInput(key, n, id);
+    });
+    num.addEventListener('change', function () {
+      setSandboxParam(key, clampNum(num.value, min, max, APP_STATE.sandbox[key]));
+      onSandboxChange(id + '-num');
+    });
+    return el('div', { class: 'sb-param' }, el('label', { for: id, text: label }), range, num);
+  }
+  function sandboxRibbon(vm) {
+    var dirty = vm.sandbox.active;
+    var ribbon = el('section', {
+      class: 'panel sandbox', 'aria-label': 'Model sandbox', 'data-dirty': dirty ? 'true' : 'false'
+    });
+    ribbon.appendChild(el('div', { class: 'sb-main' },
+      el('span', { class: 'sb-badge', text: 'Submitted model 0.2460 · n=119' }),
+      sbControl('multiple', 'Multiple', 0.10, 0.60, 0.001),
+      sbControl('growthWeight', 'Growth wt', 0, 1, 0.05),
+      sbControl('maturityFloor', 'Maturity floor', 0.4, 0.8, 0.05),
+      el('button', {
+        type: 'button', class: 'button sb-adv', 'aria-expanded': APP_STATE.sbAdvanced ? 'true' : 'false',
+        text: APP_STATE.sbAdvanced ? 'Advanced ▾' : 'Advanced ▸',
+        onclick: function () { APP_STATE.sbAdvanced = !APP_STATE.sbAdvanced; render(); }
+      }),
+      el('span', { class: 'sb-presets', role: 'group', 'aria-label': 'Sandbox presets' },
+        el('button', { type: 'button', class: 'button', text: 'Calibrated', onclick: function () { applySandboxPreset('calibrated'); } }),
+        el('button', { type: 'button', class: 'button', text: 'Bear 0.15×', onclick: function () { applySandboxPreset('conservative'); } }),
+        el('button', { type: 'button', class: 'button', text: 'Bull 0.38×', onclick: function () { applySandboxPreset('bull'); } }),
+        el('button', { type: 'button', class: 'button', text: 'Reset', onclick: function () { applySandboxPreset('reset'); } })
+      ),
+      el('span', { class: 'sb-readout', id: 'sb-readout', text: sandboxReadoutText(vm) }),
+      dirty ? el('span', { class: 'sb-dirty-tag', text: 'SANDBOX — not the submitted model' }) : null
+    ));
+    if (APP_STATE.sbAdvanced) {
+      ribbon.appendChild(el('div', { class: 'sb-advanced' },
+        sbControl('growthFloor', 'Growth clamp lo', -100, 0, 5),
+        sbControl('growthCap', 'Growth clamp hi', 0, 200, 5),
+        sbControl('maturityDays', 'Age cap (days)', 365, 2190, 5),
+        el('span', { class: 'sub', text: 'Advanced: clamp bounds and age cap. These change the scenario only — the submitted model stays 0.2460, and a fresh load always starts there.' })
+      ));
+    }
+    return ribbon;
+  }
+
+  // ----- S2: compare. The tray is a sticky bar with the selection; the panel is a
+  // docked section below the ribbon (never a modal — the judge must see the board
+  // and move the sandbox while comparing).
+  function compareTray(vm) {
+    if (APP_STATE.compare.size === 0) return null;
+    var bar = el('div', { class: 'cmp-tray', role: 'group', 'aria-label': 'Comparison' },
+      el('span', { class: 'sub', text: APP_STATE.compare.size + '/4 selected' }));
+    vm.compareRows.forEach(function (v) {
+      bar.appendChild(el('span', { class: 'cmp-chip' },
+        el('b', { text: '#' + v.simRank + ' ' + v.row.name }),
+        el('button', { type: 'button', class: 'cmp-x', 'aria-label': 'Remove ' + v.row.name + ' from comparison', text: '×', onclick: function () { toggleCompare(v.row.slug); } })
+      ));
+    });
+    if (APP_STATE.compare.size === 1) bar.appendChild(el('span', { class: 'sub', text: 'Add 1 more to compare.' }));
+    bar.appendChild(el('button', { type: 'button', class: 'button', text: 'Compare Top 3', onclick: compareTop3 }));
+    bar.appendChild(el('button', { type: 'button', class: 'button', text: 'Clear', onclick: clearCompare }));
+    return bar;
+  }
+  function comparePanel(vm) {
+    var rows = vm.compareRows;
+    if (rows.length < 2) return null;
+    var model = vm.sandbox.model;
+    var maxTvl = Math.max.apply(null, rows.map(function (v) { return v.row.tvl_usd; }));
+    var maxImp = Math.max.apply(null, rows.map(function (v) { return v.implied; }));
+    var facs = rows.map(function (v) { return factorsOf(v.row, model); });
+    var maxG = Math.max.apply(null, facs.map(function (f) { return f.growthMult; }));
+    var maxA = Math.max.apply(null, facs.map(function (f) { return f.maturity; }));
+    function fbar(value, max) {
+      var w = max > 0 ? Math.max(4, Math.round((value / max) * 100)) : 4;
+      return el('div', { class: 'fbar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + w + '%' }));
+    }
+    function metricCells(make) {
+      var made = rows.map(make);
+      var bestIdx = -1;
+      var bestVal = null;
+      made.forEach(function (m, i) {
+        if (m.best === undefined) return;
+        if (bestVal === null || m.best > bestVal) { bestVal = m.best; bestIdx = i; }
+      });
+      return made.map(function (m, i) {
+        var td = el('td', { class: 'num' + (m.cls ? ' ' + m.cls : '') });
+        td.appendChild(el('span', { text: m.text }));
+        if (m.bar) td.appendChild(m.bar);
+        if (i === bestIdx) td.appendChild(el('span', { class: 'winner', text: 'best' }));
+        if (m.sub) td.appendChild(el('span', { class: 'sub', text: m.sub }));
+        return td;
+      });
+    }
+    function headCell(v) {
+      var pinned = APP_STATE.pins.has(v.row.slug);
+      return el('th', { scope: 'col' },
+        el('div', { class: 'cmp-name' }, el('b', { text: '#' + v.simRank + ' ' + v.row.name })),
+        el('button', {
+          type: 'button', class: 'pin-btn', 'aria-pressed': pinned ? 'true' : 'false',
+          text: pinned ? 'Pinned' : 'Pin',
+          onclick: function (e) { e.stopPropagation(); togglePin(v.row.slug); }
+        })
+      );
+    }
+    var table = el('table', { class: 'cmp-matrix' },
+      el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Metric' }), rows.map(headCell))),
+      el('tbody', null,
+        el('tr', null, el('th', { scope: 'row', text: 'Rank' }), metricCells(function (v) {
+          var d = v.rankDelta;
+          return { text: '#' + v.simRank, sub: d === 0 ? 'was #' + v.baseRank : 'was #' + v.baseRank + ' ' + (d > 0 ? '▲' : '▼') + Math.abs(d), cls: d > 0 ? 'pos' : d < 0 ? 'neg' : '' };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'TVL' }), metricCells(function (v) {
+          return { text: fmtUsd(v.row.tvl_usd), bar: fbar(v.row.tvl_usd, maxTvl), best: v.row.tvl_usd };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: '7d growth' }), metricCells(function (v) {
+          return { text: fmtPct(v.row.change_7d), cls: v.row.change_7d === null ? '' : v.row.change_7d >= 0 ? 'pos' : 'neg' };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'Age' }), metricCells(function (v) {
+          return { text: fmtAge(v.row.age_days) };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'Multiple (M)' }), metricCells(function (v) {
+          return { text: String(APP_STATE.sandbox.multiple) };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'Growth factor (G)' }), metricCells(function (v, i) {
+          return { text: facs[i].growthMult.toFixed(4), bar: fbar(facs[i].growthMult, maxG), best: facs[i].growthMult };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'Maturity factor (A)' }), metricCells(function (v, i) {
+          return { text: facs[i].maturity.toFixed(4), bar: fbar(facs[i].maturity, maxA), best: facs[i].maturity };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'Implied value' }), metricCells(function (v) {
+          var d = (v.implied - v.base) / v.base * 100;
+          return { text: fmtUsd(v.implied), bar: fbar(v.implied, maxImp), best: v.implied, sub: 'frozen ' + fmtUsd(v.base) + ' · Δ ' + fmtPct(d) };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'Δ vs calibrated' }), metricCells(function (v) {
+          var d = (v.implied - v.base) / v.base * 100;
+          return { text: fmtPct(d), cls: d >= 0 ? 'pos' : 'neg' };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'Category' }), metricCells(function (v) {
+          return { text: v.row.category || 'Other' };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'Chain' }), metricCells(function (v) {
+          return { text: chainOf(v.row) };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'Token status' }), metricCells(function (v) {
+          return { text: 'no token' };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'Farm plan' }), metricCells(function (v) {
+          var t = farmTotals(v.row);
+          return { text: '$' + t.capital + ' capital + ~$' + t.gas + ' gas · ' + t.hold + 'd hold' };
+        })),
+        el('tr', null, el('th', { scope: 'row', text: 'Strongest / weakest' }), metricCells(function (v, i) {
+          var n = { TVL: v.row.tvl_usd / maxTvl, Growth: facs[i].growthMult / maxG, Maturity: facs[i].maturity / maxA };
+          var keys = ['TVL', 'Growth', 'Maturity'];
+          var strong = keys[0], weak = keys[0];
+          keys.forEach(function (k) { if (n[k] > n[strong]) strong = k; if (n[k] < n[weak]) weak = k; });
+          return { text: strong + ' / ' + weak };
+        }))
+      )
+    );
+    var foot = el('div', { class: 'cmp-foot' },
+      el('button', {
+        type: 'button', class: 'button', text: 'Export compared CSV',
+        onclick: function () {
+          var ok = download('token-radar-compared.csv', exportRows(vm.compareRows, { multiple: APP_STATE.sandbox.multiple, active: vm.sandbox.active }), 'text/csv;charset=utf-8');
+          setExportStatus(ok ? 'Exported ' + vm.compareRows.length + ' compared rows.' : 'Export failed in this browser.');
+        }
+      }),
+      el('button', {
+        type: 'button', class: 'button', text: 'Pin all',
+        onclick: function () {
+          rows.forEach(function (v) { if (!APP_STATE.pins.has(v.row.slug)) APP_STATE.pins.add(v.row.slug); });
+          saveSet(PIN_KEY, APP_STATE.pins);
+          writeHash();
+          render();
+        }
+      }),
+      el('button', { type: 'button', class: 'button', text: 'Close', onclick: clearCompare })
+    );
+    return el('section', { class: 'panel cmp-panel', 'aria-label': 'Comparison' },
+      el('div', { class: 'cmp-head' },
+        el('h2', { text: 'Comparison — ' + rows.length + ' selected' }),
+        el('span', { class: 'sub', text: 'Scenario values follow the sandbox live; frozen values stay beside them.' })
+      ),
+      el('div', { class: 'table-wrap' }, table),
+      foot
+    );
+  }
+
+  // ----- S2: farm plans. The pinned set is the only source; the toggle switches
+  // the set the totals and rows are computed from. Never a yield optimizer: no APY
+  // is promised, totals are sums of the per-protocol plans.
+  function farmSection(vm) {
+    var f = vm.farm;
+    var t = f.totals;
+    var evPerDollar = t.capital > 0 ? t.implied / t.capital : 0;
+    var holdMin = Infinity, holdMax = -Infinity;
+    f.set.forEach(function (v) { var h = farmTotals(v.row).hold; if (h < holdMin) holdMin = h; if (h > holdMax) holdMax = h; });
+    if (f.set.length === 0) { holdMin = 0; holdMax = 0; }
+    var toggle = el('div', { class: 'tabs', role: 'group', 'aria-label': 'Farm set' },
+      el('button', { type: 'button', 'aria-pressed': f.mode === 'all' ? 'true' : 'false', text: 'All watchlist (' + DATA.board_size + ')', onclick: function () { setFarmView('all'); } }),
+      el('button', { type: 'button', 'aria-pressed': f.mode === 'pinned' ? 'true' : 'false', text: 'Pinned portfolio only (' + APP_STATE.pins.size + ')', onclick: function () { setFarmView('pinned'); } })
+    );
+    var section = el('section', { class: 'panel farm', 'aria-label': 'Farm plans' },
+      el('div', { class: 'farm-head' },
+        el('h2', { text: 'Farm plans' }),
+        toggle,
+        APP_STATE.pins.size ? el('span', { class: 'farm-dot', text: '● ' + APP_STATE.pins.size + ' pinned' }) : null
+      ),
+      el('p', { class: 'sub', text: 'A curated research watchlist, not a live yield optimizer. No APY is promised; totals are sums of the per-protocol plans below.' }),
+      el('div', { class: 'farm-totals' },
+        el('div', null, el('span', { text: 'Total capital' }), el('b', { class: 'num', text: '$' + t.capital })),
+        el('div', null, el('span', { text: 'Total gas' }), el('b', { class: 'num', text: '~$' + t.gas })),
+        el('div', null, el('span', { text: 'Hold' }), el('b', { class: 'num', text: holdMin + '–' + holdMax + ' days' })),
+        el('div', null, el('span', { text: 'Weekly time' }), el('b', { class: 'num', text: t.weeklyMinutes + ' min / week' })),
+        el('div', null, el('span', { text: 'Implied value per $1 of capital' + (vm.sandbox.active ? ' (scenario)' : ' (calibrated)') }), el('b', { class: 'num', text: fmtUsd(evPerDollar) }))
+      )
+    );
+    if (f.mode === 'pinned' && f.hidden > 0) {
+      section.appendChild(el('div', { class: 'farm-banner' },
+        el('span', { text: APP_STATE.pins.size + ' pinned · ' + f.set.length + ' matched · ' + f.hidden + ' hidden by current filters' + (f.hiddenByChain ? ' (' + f.hiddenByChain + ' by chain filter)' : '') }),
+        el('button', {
+          type: 'button', class: 'button', text: 'Show all pinned',
+          onclick: function () { APP_STATE.chains.clear(); APP_STATE.category = 'all'; APP_STATE.q = ''; APP_STATE.pinnedOnly = false; writeHash(); render(); }
+        })
+      ));
+    }
+    if (f.set.length === 0) {
+      section.appendChild(el('div', { class: 'empty' },
+        el('h2', { text: f.mode === 'pinned' ? 'Nothing pinned in this view' : 'No farm plans in this view' }),
+        el('p', { text: f.mode === 'pinned' ? 'Pin protocols from the board to build a farm portfolio, or switch to All watchlist.' : 'Clear the filters to see the farm plans again.' }),
+        el('button', { class: 'button primary', type: 'button', text: 'Show all watchlist', onclick: function () { setFarmView('all'); } })
+      ));
+      return section;
+    }
+    var shown = f.mode === 'all' ? f.set.slice(0, 10) : f.set;
+    var tbody = el('tbody');
+    shown.forEach(function (v) {
+      var r = v.row;
+      var ft = farmTotals(r);
+      var pinned = APP_STATE.pins.has(r.slug);
+      tbody.appendChild(el('tr', null,
+        el('td', null, el('div', { class: 'name' }, el('b', { text: '#' + v.simRank + ' ' + r.name }), el('span', { class: 'sub', text: (r.category || 'Other') }))),
+        el('td', { class: 'num', text: chainOf(r) }),
+        el('td', { class: 'num', text: '$' + ft.capital }),
+        el('td', { class: 'num', text: '~$' + ft.gas }),
+        el('td', { class: 'num', text: ft.hold + 'd' }),
+        el('td', null, el('span', { class: 'sub', text: weeklyActionFor(r) })),
+        el('td', { class: 'num', text: fmtUsd(v.implied / ft.capital) }),
+        el('td', null, el('button', {
+          type: 'button', class: 'pin-btn', 'aria-pressed': pinned ? 'true' : 'false',
+          text: pinned ? 'Pinned' : 'Pin',
+          onclick: function (e) { e.stopPropagation(); togglePin(r.slug); }
+        }))
+      ));
+    });
+    section.appendChild(el('div', { class: 'table-wrap' },
+      el('table', { class: 'farm-table' },
+        el('caption', { class: 'sub', text: f.mode === 'all' ? 'Top 10 of ' + f.set.length + ' by implied value — totals above cover all ' + f.set.length + '.' : f.set.length + ' pinned protocols in this view.' }),
+        el('thead', null, el('tr', null,
+          el('th', { scope: 'col', text: 'Protocol' }), el('th', { scope: 'col', text: 'Chain' }),
+          el('th', { scope: 'col', text: 'Capital' }), el('th', { scope: 'col', text: 'Gas' }),
+          el('th', { scope: 'col', text: 'Hold' }), el('th', { scope: 'col', text: 'Weekly action' }),
+          el('th', { scope: 'col', text: 'Implied / $1' }), el('th', { scope: 'col', text: 'Pin' }))),
+        tbody
+      )
+    ));
+    return section;
   }
 
   function sortHeader(key, label) {
@@ -574,6 +1126,22 @@
     return el('td', null, b);
   }
 
+  function compareCell(v) {
+    var r = v.row;
+    var selected = APP_STATE.compare.has(r.slug);
+    var disabled = !selected && APP_STATE.compare.size >= 4;
+    var box = el('input', {
+      type: 'checkbox', class: 'cmp-box',
+      'aria-label': 'Compare ' + r.name,
+      title: disabled ? 'Compare holds 4 protocols' : 'Compare ' + r.name
+    });
+    box.checked = selected;
+    box.disabled = disabled;
+    box.addEventListener('click', function (e) { e.stopPropagation(); toggleCompare(r.slug); });
+    box.addEventListener('keydown', function (e) { e.stopPropagation(); });
+    return el('td', null, box);
+  }
+
   function boardTable(vm) {
     if (vm.view.length === 0) {
       return el('div', { class: 'panel' }, el('div', { class: 'empty' },
@@ -594,6 +1162,12 @@
       var r = v.row;
       var growth = r.change_7d === null ? 'n/a' : fmtPct(r.change_7d);
       var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
+      var d = v.rankDelta;
+      var rankCell = (!vm.sandbox.active || d === 0)
+        ? el('td', { class: 'num', text: String(v.simRank) })
+        : el('td', { class: 'num' },
+          el('span', { text: String(v.simRank) }),
+          el('span', { class: 'sub rank-delta ' + (d > 0 ? 'pos' : 'neg'), text: 'was #' + v.baseRank + ' ' + (d > 0 ? '▲' : '▼') + Math.abs(d) }));
       var tr = el('tr', {
         'data-selected': APP_STATE.selected === r.slug ? 'true' : 'false',
         tabindex: '0',
@@ -601,7 +1175,8 @@
         onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } }
       },
         pinCell(r),
-        el('td', { class: 'num', text: String(r.rank) }),
+        compareCell(v),
+        rankCell,
         el('td', null, el('div', { class: 'name' },
           el('b', { text: r.name }),
           el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
@@ -609,10 +1184,13 @@
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
         el('td', { class: 'num ' + growthClass, text: growth }),
         el('td', { class: 'num', text: fmtAge(r.age_days) }),
-        el('td', null, el('div', { class: 'implied' },
-          el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((v.implied / max) * 100)) + '%' })),
-          el('span', { class: 'num', text: fmtUsd(v.implied) })
-        )),
+        el('td', null,
+          el('div', { class: 'implied' },
+            el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((v.implied / max) * 100)) + '%' })),
+            el('span', { class: 'num', text: fmtUsd(v.implied) })
+          ),
+          vm.sandbox.active ? el('div', { class: 'sub delta', text: 'frozen ' + fmtUsd(v.base) + ' · Δ ' + fmtPct((v.implied - v.base) / v.base * 100) }) : null
+        ),
         el('td', null, el('span', { class: 'status', text: 'no token' }))
       );
       tbody.appendChild(tr);
@@ -620,9 +1198,10 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Select a row for its model and farm plan.' }),
+          el('caption', { class: 'sub', text: vm.sandbox.active ? 'Scenario values: strongest scenario implied value first. Frozen values stay beside each scenario value.' : 'Pre-token protocols, strongest implied value first. Select a row for its model and farm plan.' }),
           el('thead', null, el('tr', null,
             el('th', { scope: 'col', text: 'Pin' }),
+            el('th', { scope: 'col', text: 'Compare' }),
             sortHeader('implied', 'Rank'),
             sortHeader('name', 'Protocol'),
             sortHeader('tvl', 'TVL'),
@@ -760,8 +1339,14 @@
     shell.appendChild(lede());
     shell.appendChild(integrityStrip());
     if (APP_STATE.tab === 'pre-token' && vm.pinned.length) shell.appendChild(pinnedSection(vm));
+    if (APP_STATE.tab === 'pre-token') shell.appendChild(sandboxRibbon(vm));
+    var tray = APP_STATE.tab === 'pre-token' ? compareTray(vm) : null;
+    if (tray) shell.appendChild(tray);
+    var panel = APP_STATE.tab === 'pre-token' ? comparePanel(vm) : null;
+    if (panel) shell.appendChild(panel);
     shell.appendChild(controls(vm));
     shell.appendChild(APP_STATE.tab === 'pre-token' ? boardTable(vm) : liveTable(vm));
+    if (APP_STATE.tab === 'pre-token') shell.appendChild(farmSection(vm));
     if (APP_STATE.tab === 'pre-token') shell.appendChild(modelPanel());
     app.appendChild(shell);
     app.setAttribute('aria-busy', 'false');
@@ -771,20 +1356,40 @@
       var q = document.getElementById('q');
       if (q) { q.focus(); try { q.setSelectionRange(q.value.length, q.value.length); } catch (e) {} }
     }
+    if (focusAfterRender) {
+      var f = document.getElementById(focusAfterRender);
+      if (f) f.focus();
+      focusAfterRender = null;
+    }
   }
 
   // Test hook: the page's own functions, callable from a test harness. Nothing here
   // changes the board; it only exposes what the page already computes.
   window.__RADAR_TEST__ = {
-    version: 'fase3a-s1',
+    version: 'fase3b-s2',
     state: APP_STATE,
     baseline: BASELINE_MODEL,
+    sandboxDefaults: SANDBOX_DEFAULTS,
     computeViewModel: computeViewModel,
     impliedOf: impliedOf,
+    factorsOf: factorsOf,
     togglePin: togglePin,
+    clearPins: function () { APP_STATE.pins.clear(); saveSet(PIN_KEY, APP_STATE.pins); writeHash(); render(); },
     setTheme: setTheme,
     exportRows: exportRows,
-    auditJson: auditJson
+    auditJson: auditJson,
+    toggleCompare: toggleCompare,
+    compareTop3: compareTop3,
+    clearCompare: function () { APP_STATE.compare.clear(); writeHash(); render(); },
+    setSandbox: function (patch) {
+      Object.keys(patch).forEach(function (k) { if (k in APP_STATE.sandbox) APP_STATE.sandbox[k] = patch[k]; });
+      render();
+    },
+    resetSandbox: function () { applySandboxPreset('reset'); },
+    applySandboxPreset: applySandboxPreset,
+    setFarmView: setFarmView,
+    parityCheck: parityCheck,
+    farmTotals: farmTotals
   };
 
   APP_STATE.pins = loadSet(PIN_KEY);
@@ -794,9 +1399,17 @@
   var knownSlugs = {};
   DATA.rows.forEach(function (r) { knownSlugs[r.slug] = true; });
   APP_STATE.pins.forEach(function (s) { if (!knownSlugs[s]) APP_STATE.pins.delete(s); });
+  // Starter pins: the top 3 pre-token protocols, on a first visit only — never
+  // over stored pins or an explicit #pin= hash.
+  if (!pinsStored() && window.location.hash.indexOf('pin=') < 0) {
+    STARTER_PINS.forEach(function (s) { if (knownSlugs[s]) APP_STATE.pins.add(s); });
+    saveSet(PIN_KEY, APP_STATE.pins);
+  }
   var knownChains = {};
   DATA.rows.concat(DATA.live).forEach(function (r) { (r.chains || []).forEach(function (c) { knownChains[c] = true; }); });
   APP_STATE.chains.forEach(function (c) { if (!knownChains[c]) APP_STATE.chains.delete(c); });
+  // The toast lives outside the re-rendered shell so a render never kills it.
+  document.body.appendChild(el('div', { id: 'toast', class: 'toast', role: 'status', 'aria-live': 'polite' }));
   render();
   window.addEventListener('keydown', function (e) {
     if (e.key === 'Escape' && dialog.open) dialog.close();

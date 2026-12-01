@@ -3,7 +3,7 @@
 // dependencies). Set CHROME_HEADLESS_SHELL to the headless-shell binary, or leave the
 // default Playwright cache path. Run from the repo root: node tools/browser-test.mjs [test|shots|all]
 // Usage: node tools/browser-test.mjs test   # regression tests + parity + invariant
-//        node tools/browser-test.mjs shots  # 4 screenshots, 1440x900, into screenshots/
+//        node tools/browser-test.mjs shots  # 6 screenshots (4 submission + 2 S2 evidence), 1440x900, into screenshots/
 import { spawn } from 'node:child_process';
 import { writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -100,9 +100,9 @@ async function ev(expr) {
   return r.result.value;
 }
 
-async function shot(name) {
+async function shot(name, dir = SHOTS) {
   const r = await send('Page.captureScreenshot', { format: 'png' });
-  writeFileSync(`${SHOTS}/${name}`, Buffer.from(r.data, 'base64'));
+  writeFileSync(`${dir}/${name}`, Buffer.from(r.data, 'base64'));
 }
 
 async function close(child) {
@@ -126,8 +126,11 @@ async function runTests() {
     await navigate(PAGE);
 
     // T1 initial load: 178 rows, 758 protocols, shell rendered.
-    record('01 initial load 758', (await ev(`window.RADAR && window.RADAR.integrity.total_protocols === 758 && document.querySelectorAll('tbody tr').length === 178 && !!document.querySelector('.shell')`)) ? 'PASS' : 'FAIL',
-      `rows=${await ev(`document.querySelectorAll('tbody tr').length`)}`);
+    record('01 initial load 758', (await ev(`window.RADAR && window.RADAR.integrity.total_protocols === 758 && document.querySelectorAll('.panel:not(.farm) table tbody tr').length === 178 && !!document.querySelector('.shell')`)) ? 'PASS' : 'FAIL',
+      `rows=${await ev(`document.querySelectorAll('.panel:not(.farm) table tbody tr').length`)}`);
+
+    // T22 starter pins: a fresh profile starts with the top 3 pre-pinned (S2).
+    record('22 starter pins (top 3)', (await ev(`(() => { const T = window.__RADAR_TEST__; return T.state.pins.size === 3 && ['steakhouse-financial', 'gauntlet', 'veda'].every(s => T.state.pins.has(s)) && document.querySelector('.pinned h2').textContent.includes('(3)'); })()`)) ? 'PASS' : 'FAIL');
 
     // T2 baseline multiple exactly 0.2460.
     record('02 baseline multiple 0.2460', (await ev(`window.__RADAR_TEST__.baseline.calibrated_multiple === 0.246`)) ? 'PASS' : 'FAIL');
@@ -151,18 +154,41 @@ async function runTests() {
     await sleep(300);
 
     // T6 pin persists after reload (localStorage, clean URL without hash).
+    // S2 starter pins pre-pin the top 3 on a fresh profile, so clear first; and
+    // clearing all pins must stay cleared (no starter re-apply on reload).
+    await ev(`window.__RADAR_TEST__.clearPins()`);
+    await sleep(300);
     await ev(`[...document.querySelectorAll('button.pin-btn')][0].click()`);
     await sleep(300);
     const pinnedBefore = await ev(`document.querySelector('.pinned') !== null && document.querySelector('.pinned h2').textContent.includes('(1)')`);
     await navigate(PAGE);
     const pinnedAfter = await ev(`document.querySelector('.pinned') !== null && document.querySelector('.pinned h2').textContent.includes('Steakhouse Financial') || (document.querySelector('.pinned') !== null && document.querySelector('.pinned-list').textContent.includes('Steakhouse Financial'))`);
-    record('06 pin persists after reload', pinnedBefore && pinnedAfter ? 'PASS' : 'FAIL', `before=${pinnedBefore} after=${pinnedAfter}`);
     await ev(`window.__RADAR_TEST__.togglePin('steakhouse-financial')`);
     await sleep(300);
+    await navigate(PAGE);
+    const noReapply = await ev(`window.__RADAR_TEST__.state.pins.size === 0`);
+    record('06 pin persists after reload', pinnedBefore && pinnedAfter && noReapply ? 'PASS' : 'FAIL', `before=${pinnedBefore} after=${pinnedAfter} noReapply=${noReapply}`);
 
-    // T7/T8 compare — S2 scope, not built in S1.
-    record('07 compare exactly 4', 'SKIP', 'compare is S2 scope (30 Nov), not built in S1');
-    record('08 compare 5th rejected', 'SKIP', 'compare is S2 scope (30 Nov), not built in S1');
+    // T7 compare exactly 4: select 4 rows, panel shows 4 columns in rank order.
+    await ev(`window.__RADAR_TEST__.clearCompare()`);
+    await sleep(200);
+    await ev(`[...document.querySelectorAll('input.cmp-box')].slice(0, 4).forEach(b => b.click())`);
+    await sleep(300);
+    const cmp4 = await ev(`(() => { const T = window.__RADAR_TEST__; return T.state.compare.size === 4 && document.querySelectorAll('.cmp-matrix thead th').length === 5 && document.querySelector('.cmp-panel h2').textContent.includes('4 selected'); })()`);
+    record('07 compare exactly 4', cmp4 ? 'PASS' : 'FAIL');
+    // T8 compare 5th rejected: remaining boxes disabled, hook call shows the toast.
+    const cmp5dom = await ev(`[...document.querySelectorAll('input.cmp-box')].slice(4).every(b => b.disabled)`);
+    await ev(`window.__RADAR_TEST__.toggleCompare('upshift')`);
+    await sleep(300);
+    const cmp5 = await ev(`(() => { const T = window.__RADAR_TEST__; const toast = document.getElementById('toast'); return T.state.compare.size === 4 && !T.state.compare.has('upshift') && toast.getAttribute('data-show') === 'true' && toast.textContent.includes('4 protocols'); })()`);
+    record('08 compare 5th rejected', cmp5dom && cmp5 ? 'PASS' : 'FAIL', `disabled=${cmp5dom} toast=${cmp5}`);
+    // T8b Compare Top 3 replaces the selection with the current top 3.
+    await ev(`[...document.querySelectorAll('button')].find(b => b.textContent === 'Compare Top 3').click()`);
+    await sleep(300);
+    const top3 = await ev(`(() => { const T = window.__RADAR_TEST__; const ids = [...T.state.compare]; return ids.length === 3 && ids.includes('steakhouse-financial') && ids.includes('gauntlet') && ids.includes('veda'); })()`);
+    record('08b compare Top 3 replaces', top3 ? 'PASS' : 'FAIL');
+    await ev(`window.__RADAR_TEST__.clearCompare()`);
+    await sleep(200);
 
     // T9 CSV full board: 178 pre-token + 24 live, required columns, BOM.
     const csvFull = await ev(`(() => { const T = window.__RADAR_TEST__; const all = window.RADAR.rows.map(r => ({row: r, implied: T.impliedOf(r, T.baseline), isLive: false})).concat(window.RADAR.live.map(r => ({row: r, implied: null, isLive: true}))); return T.exportRows(all); })()`);
@@ -185,9 +211,41 @@ async function runTests() {
     await ev(`[...document.querySelectorAll('button')].find(b => b.textContent === 'Clear chains').click()`);
     await sleep(300);
 
-    // T11/T12 sandbox — S2 scope, not built in S1.
-    record('11 sandbox reset to baseline', 'SKIP', 'sandbox is S2 scope (30 Nov), not built in S1');
-    record('12 sandbox recompute', 'SKIP', 'sandbox is S2 scope (30 Nov), not built in S1');
+    // T11 sandbox reset to baseline: dirty it (M-only: dollars rescale, ranks hold),
+    // then reset — all 178 implied values + ranking identical to the snapshot.
+    const sb11 = await ev(`(async () => {
+      const T = window.__RADAR_TEST__;
+      const snap = () => T.computeViewModel(T.state).view.map(v => v.implied).join(',');
+      const before = snap();
+      T.setSandbox({multiple: 0.38});
+      const vmDirty = T.computeViewModel(T.state);
+      const dirtyOk = vmDirty.sandbox.active && vmDirty.sandbox.dTotal > 0 && vmDirty.sandbox.moved === 0;
+      // DOM path: set the Multiple range to the calibrated value and release.
+      const r = document.getElementById('sb-multiple');
+      r.value = '0.246'; r.dispatchEvent(new Event('input', {bubbles: true})); r.dispatchEvent(new Event('change', {bubbles: true}));
+      const vmDom = T.computeViewModel(T.state);
+      const domOk = !vmDom.sandbox.active && Math.abs(Number(document.getElementById('sb-multiple').value) - 0.246) < 1e-9;
+      T.resetSandbox();
+      const after = snap();
+      const vmClean = T.computeViewModel(T.state);
+      return {dirtyOk, domOk, resetOk: !vmClean.sandbox.active && before === after};
+    })()`);
+    record('11 sandbox reset to baseline', sb11.dirtyOk && sb11.domOk && sb11.resetOk ? 'PASS' : 'FAIL', `dirtyOk=${sb11.dirtyOk} domOk=${sb11.domOk} resetOk=${sb11.resetOk}`);
+
+    // T12 sandbox recompute: growth weight 1.0 moves ranks (non-uniform) and the
+    // table shows per-row deltas + rank deltas; reset restores the baseline.
+    const sb12 = await ev(`(async () => {
+      const T = window.__RADAR_TEST__;
+      T.setSandbox({growthWeight: 1.0});
+      const vm = T.computeViewModel(T.state);
+      const movedOk = vm.sandbox.active && vm.sandbox.moved > 0;
+      const deltaShown = [...document.querySelectorAll('.delta')].length > 0;
+      const rankDeltaShown = [...document.querySelectorAll('.rank-delta')].length > 0;
+      T.resetSandbox();
+      const clean = T.computeViewModel(T.state);
+      return {movedOk, deltaShown, rankDeltaShown, cleanOk: !clean.sandbox.active};
+    })()`);
+    record('12 sandbox recompute', sb12.movedOk && sb12.deltaShown && sb12.rankDeltaShown && sb12.cleanOk ? 'PASS' : 'FAIL', `movedOk=${sb12.movedOk} delta=${sb12.deltaShown} rankDelta=${sb12.rankDeltaShown} clean=${sb12.cleanOk}`);
 
     // T13 theme: obsidian + terminal change the page, choice persists.
     await ev(`window.__RADAR_TEST__.setTheme('obsidian')`);
@@ -208,7 +266,7 @@ async function runTests() {
     const emptyShown = await ev(`document.querySelector('.empty h2') !== null && document.querySelector('.empty h2').textContent.includes('No protocol matches')`);
     await ev(`[...document.querySelectorAll('button')].find(b => b.textContent === 'Clear filters').click()`);
     await sleep(300);
-    const restored = await ev(`document.querySelectorAll('tbody tr').length === 178`);
+    const restored = await ev(`document.querySelectorAll('.panel:not(.farm) table tbody tr').length === 178`);
     record('14 empty filter + clear', emptyShown && restored ? 'PASS' : 'FAIL', `empty=${emptyShown} restored=${restored}`);
 
     // T15 missing fields render without NaN; every implied is finite.
@@ -226,6 +284,8 @@ async function runTests() {
     record('18 baseline invariant (state round-trip)', inv.same ? 'PASS' : 'FAIL');
 
     // T19 URL sync: chains + pins survive a reload through the hash.
+    await ev(`window.__RADAR_TEST__.clearPins()`);
+    await sleep(200);
     await ev(`[...document.querySelectorAll('button.chip')].find(b => b.textContent.startsWith('Solana')).click()`);
     await sleep(200);
     await ev(`[...document.querySelectorAll('button.pin-btn')][0].click()`);
@@ -234,6 +294,63 @@ async function runTests() {
     await navigate(PAGE + hash);
     const restoredHash = await ev(`window.__RADAR_TEST__.state.chains.has('Solana') && window.__RADAR_TEST__.state.pins.size === 1`);
     record('19 URL sync chains+pins', hash.includes('chain=Solana') && hash.includes('pin=') && restoredHash ? 'PASS' : 'FAIL', `hash=${hash}`);
+
+    // T20 parity chip: the integrity strip reports the live 178/178 check.
+    record('20 parity chip 178/178', (await ev(`[...document.querySelectorAll('.integrity-item b')].some(b => b.textContent.includes('Parity ✓ 178/178'))`)) ? 'PASS' : 'FAIL');
+
+    // T21 pin-to-farm sync: pinning recomputes the farm totals for the pinned set,
+    // unpinning updates them; the farm panel shows the totals in the DOM.
+    const farm21 = await ev(`(async () => {
+      const T = window.__RADAR_TEST__;
+      T.state.chains.clear(); T.state.category = 'all'; T.state.q = ''; T.state.pinnedOnly = false;
+      T.clearPins();
+      T.togglePin('steakhouse-financial');
+      T.togglePin('gauntlet');
+      T.setFarmView('pinned');
+      const vm = T.computeViewModel(T.state);
+      const t = vm.farm.totals;
+      const s = T.farmTotals(window.RADAR.rows.find(r => r.slug === 'steakhouse-financial'));
+      const g = T.farmTotals(window.RADAR.rows.find(r => r.slug === 'gauntlet'));
+      const ok = vm.farm.set.length === 2 && t.capital === s.capital + g.capital && t.gas === s.gas + g.gas;
+      const domOk = document.querySelector('.farm') !== null && document.querySelector('.farm-totals').textContent.includes('$' + t.capital);
+      T.togglePin('steakhouse-financial');
+      const vm2 = T.computeViewModel(T.state);
+      const unpinOk = vm2.farm.set.length === 1 && vm2.farm.totals.capital === g.capital;
+      T.setFarmView('all');
+      T.clearPins();
+      return {ok, domOk, unpinOk};
+    })()`);
+    record('21 pin-to-farm sync', farm21.ok && farm21.domOk && farm21.unpinOk ? 'PASS' : 'FAIL', `ok=${farm21.ok} dom=${farm21.domOk} unpin=${farm21.unpinOk}`);
+
+    // T23 export sandbox columns: dirty sandbox splits calibrated vs sandbox
+    // implied and flags sandbox_active=1; reset restores equality and flag 0.
+    const exp23 = await ev(`(async () => {
+      const T = window.__RADAR_TEST__;
+      T.setSandbox({multiple: 0.38});
+      const vm = T.computeViewModel(T.state);
+      const csvDirty = T.exportRows(vm.view, {multiple: 0.38, active: true});
+      const lines = csvDirty.split('\\r\\n').filter(l => l.length > 0);
+      const head = lines[0].split(',');
+      const ci = head.indexOf('calibrated_implied_fdv'), si = head.indexOf('sandbox_implied_fdv'), fi = head.indexOf('sandbox_active');
+      const first = lines[1].split(',');
+      const splitOk = ci >= 0 && si >= 0 && fi >= 0 && first[ci] !== first[si] && first[fi] === '1';
+      T.resetSandbox();
+      const vm2 = T.computeViewModel(T.state);
+      const csvClean = T.exportRows(vm2.view, {multiple: 0.246, active: false});
+      const lines2 = csvClean.split('\\r\\n').filter(l => l.length > 0);
+      const first2 = lines2[1].split(',');
+      const cleanOk = first2[ci] === first2[si] && first2[fi] === '0';
+      return {splitOk, cleanOk};
+    })()`);
+    record('23 export sandbox columns', exp23.splitOk && exp23.cleanOk ? 'PASS' : 'FAIL', `split=${exp23.splitOk} clean=${exp23.cleanOk}`);
+
+    // T24 hash round-trip: #sb= + #cmp= restore the sandbox and the comparison.
+    // (The ?t24=1 query forces a real reload: a fragment-only navigation would
+    // not re-run the boot-time hash read.)
+    await navigate(PAGE + '?t24=1#sb=0.38,0.5,0.6,-60,120,1095&cmp=steakhouse-financial,gauntlet');
+    const hash24 = await ev(`(() => { const T = window.__RADAR_TEST__; const vm = T.computeViewModel(T.state); return T.state.sandbox.multiple === 0.38 && vm.sandbox.active && T.state.compare.size === 2 && document.querySelector('.cmp-panel') !== null; })()`);
+    record('24 hash sb+cmp round-trip', hash24 ? 'PASS' : 'FAIL');
+    await navigate(PAGE);
 
     // T16 console errors (checked last, after all interactions).
     await sleep(300);
@@ -250,11 +367,16 @@ async function runTests() {
 
 async function runShots() {
   mkdirSync(SHOTS, { recursive: true });
+  mkdirSync(`${SHOTS}/s2-evidence`, { recursive: true });
   const jobs = [
-    { name: '1-board.png', url: PAGE, note: 'default board' },
+    { name: '1-board.png', url: PAGE, note: 'default board (S2: ribbon + starter pins)' },
     { name: '2-detail.png', url: PAGE + '#p=steakhouse-financial', note: 'rank 1 detail + weekly callout' },
-    { name: '3-filtered.png', url: PAGE + '#chain=Base', note: 'chain filter Base' },
+    { name: '3-filtered.png', url: PAGE + '#chain=Base', note: 'chain filter Base', scroll: '.controls' },
     { name: '4-pinned.png', url: PAGE + '#pin=steakhouse-financial,gauntlet', note: 'pinned section + obsidian theme', theme: 'obsidian' },
+    // S2 evidence shots (not part of the 4-image submission set — main.ts copies
+    // only files in screenshots/, never subdirectories, so these stay out of out/).
+    { name: '5-sandbox.png', dir: `${SHOTS}/s2-evidence`, url: PAGE + '#sb=0.38,0.5,0.6,-60,120,1095', note: 'Bull preset: sandbox active, deltas visible', scroll: '.sandbox' },
+    { name: '6-compare.png', dir: `${SHOTS}/s2-evidence`, url: PAGE + '#cmp=steakhouse-financial,gauntlet,veda', note: 'compare Top 3 matrix', scroll: '.cmp-panel' },
   ];
   for (let i = 0; i < jobs.length; i++) {
     const job = jobs[i];
@@ -264,16 +386,20 @@ async function runShots() {
       await connect(port);
       await navigate(job.url);
       if (job.theme) { await ev(`window.__RADAR_TEST__.setTheme('${job.theme}')`); await sleep(300); }
-      await shot(job.name);
-      console.log(`SHOT ${job.name} (${job.note})`);
+      // Scroll the feature into the 1440x900 viewport: the S2 ribbon + pinned
+      // section push the table below the fold, so an unscrolled shot of a
+      // filtered/compared view looks identical to the default board.
+      if (job.scroll) { await ev(`(document.querySelector('${job.scroll}') || document.body).scrollIntoView()`); await sleep(300); }
+      await shot(job.name, job.dir || SHOTS);
+      console.log(`SHOT ${job.dir ? job.dir + '/' : ''}${job.name} (${job.note})`);
     } finally {
       await close(child);
     }
   }
   const { statSync } = await import('node:fs');
   for (const job of jobs) {
-    const s = statSync(`${SHOTS}/${job.name}`);
-    console.log(`${job.name}: ${s.size} bytes ${s.size <= 524288 ? '(under 512 KiB)' : '(OVER 512 KiB!)'}`);
+    const s = statSync(`${job.dir || SHOTS}/${job.name}`);
+    console.log(`${job.dir ? job.dir + '/' : ''}${job.name}: ${s.size} bytes ${s.size <= 524288 ? '(under 512 KiB)' : '(OVER 512 KiB!)'}`);
   }
 }
 
