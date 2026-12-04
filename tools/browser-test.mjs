@@ -352,6 +352,124 @@ async function runTests() {
     record('24 hash sb+cmp round-trip', hash24 ? 'PASS' : 'FAIL');
     await navigate(PAGE);
 
+    // T25 audit waterfall: 758 -> 274 audited -> 96 quarantined -> 178 clean,
+    // and the completeness line 178 of 178 eligible (100%).
+    const audit25 = await ev(`(() => { const s = document.querySelector('.audit'); if (!s) return {ok: false}; const t = s.textContent; const sum = window.__RADAR_TEST__.auditSummary(); return {ok: t.includes('758') && t.includes('274') && t.includes('96') && t.includes('178') && t.includes('178 of 178 eligible (100%)') && sum.universe === 758 && sum.audited === 274 && sum.quarantined === 96 && sum.clean === 178 && sum.remainder === 484 && sum.liveOutside === 392 && sum.aboveFloorPre === 92, sum}; })()`);
+    record('25 audit waterfall 758-274-96-178', audit25.ok ? 'PASS' : 'FAIL', JSON.stringify(audit25.sum));
+
+    // T26 audit drawer: opens, lists 72 set-aside + 24 live rows, every
+    // set-aside row names a reason; closes again (later tests count panel rows).
+    await ev(`[...document.querySelectorAll('.audit button')].find(b => b.textContent.startsWith('Show the 96')).click()`);
+    await sleep(300);
+    const audit26 = await ev(`(() => { const rows = [...document.querySelectorAll('.audit-table tbody tr')]; if (rows.length !== 96) return {ok: false, n: rows.length}; const noReason = rows.slice(0, 72).filter(tr => !tr.textContent.includes('Set aside —')); const liveOk = rows.slice(72).every(tr => tr.textContent.includes('Already trades')); const reasoned = rows.slice(0, 72).every(tr => /category|version|wrapped|staked|staking|exchange|no category/i.test(tr.textContent)); return {ok: noReason.length === 0 && liveOk && reasoned, n: rows.length, noReason: noReason.length, liveOk, reasoned}; })()`);
+    record('26 audit drawer 96 rows with reasons', audit26.ok ? 'PASS' : 'FAIL', `n=${audit26.n} noReason=${audit26.noReason} liveOk=${audit26.liveOk}`);
+    await ev(`[...document.querySelectorAll('.audit button')].find(b => b.textContent.startsWith('Hide the 96')).click()`);
+    await sleep(300);
+
+    // T27 p25/p75 interval + decomposition: Steakhouse's interval brackets the
+    // implied value, the stepwise product returns the implied value, and the
+    // page's numbers match an independent recompute from the snapshot figures.
+    const iv27 = await ev(`(() => {
+      const T = window.__RADAR_TEST__;
+      const row = window.RADAR.rows.find(r => r.slug === 'steakhouse-financial');
+      const iv = T.intervalOf(row);
+      const dec = T.decompositionOf(row);
+      const g = Math.min(120, Math.max(-60, row.change_7d === null ? 0 : row.change_7d));
+      const G = 1 + (g / 100) * 0.5;
+      const age = row.age_days === null ? 365 : row.age_days;
+      const A = 0.6 + (Math.min(Math.max(age, 0), 1095) / 1095) * 0.4;
+      const lo = Math.max(1, Math.round(row.tvl_usd * window.RADAR.calibration.ratio_p25 * G * A));
+      const hi = Math.max(1, Math.round(row.tvl_usd * window.RADAR.calibration.ratio_p75 * G * A));
+      T.openDetail('steakhouse-financial');
+      const hasDecomp = document.querySelectorAll('.decomp div').length === 4;
+      const intervalText = document.body.innerText.includes('Range from live ratios (p25–p75)');
+      return {ivOk: iv.lo === lo && iv.hi === hi && iv.base === row.implied_value_usd && iv.lo < iv.base && iv.base < iv.hi, decOk: Math.abs(dec.afterA - dec.implied) <= 1 && dec.afterM > 0 && dec.afterG > 0, hasDecomp, intervalText};
+    })()`);
+    record('27 interval + decomposition', iv27.ivOk && iv27.decOk && iv27.hasDecomp && iv27.intervalText ? 'PASS' : 'FAIL', `iv=${iv27.ivOk} dec=${iv27.decOk} dom=${iv27.hasDecomp} text=${iv27.intervalText}`);
+
+    // T28 curator double-count caveat: shown for Steakhouse (Risk Curators),
+    // absent for a plain Lending row.
+    const cav28 = await ev(`(() => {
+      const T = window.__RADAR_TEST__;
+      T.openDetail('steakhouse-financial');
+      const has = document.querySelector('.caveat') !== null && document.querySelector('.caveat').textContent.includes('counted twice');
+      const lending = window.RADAR.rows.find(r => r.category === 'Lending');
+      T.openDetail(lending.slug);
+      const lacks = document.querySelector('.caveat') === null;
+      return {has, lacks, lending: lending.slug};
+    })()`);
+    record('28 curator caveat only on curators', cav28.has && cav28.lacks ? 'PASS' : 'FAIL', `steakhouse=${cav28.has} lending(${cav28.lending})=${cav28.lacks}`);
+
+    // T29 farm ROI math: recomputed from the snapshot figures — capital by TVL
+    // tier, gas, hold, opportunity cost at 5% APR, capture at 7.5% of implied
+    // value pro-rata by TVL share; break-even is cost / (implied x share).
+    const roi29 = await ev(`(() => {
+      const T = window.__RADAR_TEST__;
+      try { document.getElementById('detail').close(); } catch (e) { /* already closed */ }
+      const row = window.RADAR.rows.find(r => r.slug === 'steakhouse-financial');
+      const roi = T.roiFor(row);
+      const capital = row.tvl_usd >= 5e9 ? 250 : row.tvl_usd >= 1e9 ? 150 : row.tvl_usd >= 1e8 ? 100 : 50;
+      const hold = row.age_days === null ? 30 : row.age_days < 180 ? 60 : row.age_days < 365 ? 45 : 30;
+      const weeks = Math.ceil(hold / 7);
+      const gas = 3 + (capital >= 150 ? 8 : 4) + 2 * weeks;
+      const opp = capital * 0.05 * hold / 365;
+      const cost = gas + opp;
+      const share = capital / row.tvl_usd;
+      const g = Math.min(120, Math.max(-60, row.change_7d === null ? 0 : row.change_7d));
+      const G = 1 + (g / 100) * 0.5;
+      const age = row.age_days === null ? 365 : row.age_days;
+      const A = 0.6 + (Math.min(Math.max(age, 0), 1095) / 1095) * 0.4;
+      const lo = Math.max(1, Math.round(row.tvl_usd * window.RADAR.calibration.ratio_p25 * G * A));
+      const hi = Math.max(1, Math.round(row.tvl_usd * window.RADAR.calibration.ratio_p75 * G * A));
+      const net = (v) => v * 0.075 * share - cost;
+      const be = (v) => cost / (v * share) * 100;
+      const close = (a, b) => Math.abs(a - b) < 0.01;
+      const ok = roi.capital === capital && roi.gas === gas && roi.hold === hold && close(roi.opp, opp) && close(roi.cost, cost) && close(roi.share, share) && close(roi.bear, net(lo)) && close(roi.base, net(row.implied_value_usd)) && close(roi.bull, net(hi)) && close(roi.beBase, be(row.implied_value_usd)) && roi.beBase > 0 && roi.beBase < 100;
+      const heads = [...document.querySelectorAll('.farm-table thead th')].map(th => th.textContent);
+      const colsOk = heads.includes('Net return (Base)') && heads.includes('Break-even');
+      const totalsOk = document.querySelector('.farm-totals').textContent.includes('NetReturn (Base)');
+      const noteOk = document.body.innerText.includes('ROI assumptions (not measured)');
+      return {ok, colsOk, totalsOk, noteOk, base: roi.base, beBase: roi.beBase};
+    })()`);
+    record('29 farm ROI math', roi29.ok && roi29.colsOk && roi29.totalsOk && roi29.noteOk ? 'PASS' : 'FAIL', `math=${roi29.ok} cols=${roi29.colsOk} totals=${roi29.totalsOk} note=${roi29.noteOk} baseNet=${roi29.base} be=${roi29.beBase}`);
+
+    // T30 archetype playbooks: 8 playbooks, counts sum to 178, every board
+    // category maps to exactly one playbook, and the block renders in the farm.
+    const pb30 = await ev(`(() => {
+      const T = window.__RADAR_TEST__;
+      const cats = [...new Set(window.RADAR.rows.map(r => r.category || 'Other'))];
+      const keys = ['lending', 'perp', 'curator', 'yield', 'dex', 'bridge', 'rwa', 'specialty'];
+      const mapped = cats.every(c => keys.includes(T.archetypeFor(c)));
+      const counts = {};
+      window.RADAR.rows.forEach(r => { const k = T.archetypeFor(r.category); counts[k] = (counts[k] || 0) + 1; });
+      const sum = Object.values(counts).reduce((a, b) => a + b, 0);
+      const allKeys = keys.every(k => (counts[k] || 0) > 0);
+      const domRows = document.querySelectorAll('.playbook-table tbody tr').length;
+      return {mapped, sum, allKeys, domRows, counts};
+    })()`);
+    record('30 archetype playbooks 8/178', pb30.mapped && pb30.sum === 178 && pb30.allKeys && pb30.domRows === 8 ? 'PASS' : 'FAIL', `mapped=${pb30.mapped} sum=${pb30.sum} keys=${pb30.allKeys} dom=${pb30.domRows}`);
+
+    // T31 enrichment: an early row's detail shows its playbook, TVL tier,
+    // age, momentum and a derived thesis line naming the early radar.
+    const enr31 = await ev(`(() => {
+      const T = window.__RADAR_TEST__;
+      const row = window.RADAR.rows.find(r => r.slug === 'shift-defi');
+      const enr = T.enrichmentFor(row);
+      T.openDetail('shift-defi');
+      const txt = document.body.innerText;
+      const ok = enr.archetype === 'yield' && enr.tvlTier.indexOf('early radar') >= 0 && enr.thesis.indexOf('early radar') >= 0 && txt.includes('Early intelligence') && txt.includes(enr.archetypeName);
+      return {ok, enr};
+    })()`);
+    record('31 early-row enrichment', enr31.ok ? 'PASS' : 'FAIL', JSON.stringify(enr31.enr));
+
+    // T32 top-20 order is the S2 order (no reshuffle on defaults).
+    const top32 = await ev(`(() => {
+      const want = ['steakhouse-financial', 'gauntlet', 'veda', 'usdd', 'upshift', 'nonce-capital', 'onre', 'bittensor-dtao', 'symbiotic', 'opentrade', 'rockawayx', 'plume-vaults', 'hive-protocol', 'hyperithm', 'k3-capital', 'lightning-network', 'r25', 'b14g', 'lagoon', 'clearstar'];
+      const got = window.RADAR.rows.slice(0, 20).map(r => r.slug);
+      return {ok: want.every((s, i) => s === got[i]), got: got.join(',')};
+    })()`);
+    record('32 top-20 unchanged', top32.ok ? 'PASS' : 'FAIL', top32.got);
+
     // T16 console errors (checked last, after all interactions).
     await sleep(300);
     record('16 console: no uncaught errors', errors.length === 0 ? 'PASS' : 'FAIL', errors.slice(0, 3).join(' | '));
@@ -361,13 +479,14 @@ async function runTests() {
   const pass = results.filter((r) => r.status === 'PASS').length;
   const fail = results.filter((r) => r.status === 'FAIL').length;
   const skip = results.filter((r) => r.status === 'SKIP').length;
-  console.log(`\n${pass} passed, ${fail} failed, ${skip} skipped (S2 scope)`);
+  console.log(`\n${pass} passed, ${fail} failed, ${skip} skipped (S3 scope)`);
   return fail;
 }
 
 async function runShots() {
   mkdirSync(SHOTS, { recursive: true });
   mkdirSync(`${SHOTS}/s2-evidence`, { recursive: true });
+  mkdirSync(`${SHOTS}/s3-evidence`, { recursive: true });
   const jobs = [
     { name: '1-board.png', url: PAGE, note: 'default board (S2: ribbon + starter pins)' },
     { name: '2-detail.png', url: PAGE + '#p=steakhouse-financial', note: 'rank 1 detail + weekly callout' },
@@ -377,6 +496,9 @@ async function runShots() {
     // only files in screenshots/, never subdirectories, so these stay out of out/).
     { name: '5-sandbox.png', dir: `${SHOTS}/s2-evidence`, url: PAGE + '#sb=0.38,0.5,0.6,-60,120,1095', note: 'Bull preset: sandbox active, deltas visible', scroll: '.sandbox' },
     { name: '6-compare.png', dir: `${SHOTS}/s2-evidence`, url: PAGE + '#cmp=steakhouse-financial,gauntlet,veda', note: 'compare Top 3 matrix', scroll: '.cmp-panel' },
+    // S3 evidence shots (same rule: subdirectories never reach out/screenshots).
+    { name: '7-audit.png', dir: `${SHOTS}/s3-evidence`, url: PAGE, note: 'coverage audit waterfall + drawer open', audit: true, scroll: '.audit' },
+    { name: '8-roi.png', dir: `${SHOTS}/s3-evidence`, url: PAGE, note: 'farm ROI columns + archetype playbooks', scroll: '.farm' },
   ];
   for (let i = 0; i < jobs.length; i++) {
     const job = jobs[i];
@@ -386,6 +508,7 @@ async function runShots() {
       await connect(port);
       await navigate(job.url);
       if (job.theme) { await ev(`window.__RADAR_TEST__.setTheme('${job.theme}')`); await sleep(300); }
+      if (job.audit) { await ev(`[...document.querySelectorAll('.audit button')].find(b => b.textContent.startsWith('Show the 96')).click()`); await sleep(300); }
       // Scroll the feature into the 1440x900 viewport: the S2 ribbon + pinned
       // section push the table below the fold, so an unscrolled shot of a
       // filtered/compared view looks identical to the default board.

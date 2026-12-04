@@ -172,6 +172,10 @@ export interface Calibration {
   aggregate: number;
   /** Median mcap/TVL over ALL live protocols with a market cap (CEX included), for comparison. */
   all_live_median: number;
+  /** 25th percentile of the live mcap/TVL ratios (nearest-rank): the Bear end of a row's interval. */
+  ratio_p25: number;
+  /** 75th percentile of the live mcap/TVL ratios (nearest-rank): the Bull end of a row's interval. */
+  ratio_p75: number;
   /** Hold-out median miss factor, split A (fit on even slug hashes, test on odd). */
   holdout_median_miss_a: number;
   /** Hold-out 75th-percentile miss factor, split A. */
@@ -210,6 +214,8 @@ export interface RadarData {
   live_size: number;
   /** Protocols set aside below the floor for failing the watchlist exclusion rule. */
   set_aside_size: number;
+  /** The set-aside pool itself, with each row's exact fail reasons (the audit drawer). */
+  set_aside_rows: SetAsideRow[];
   calibration: Calibration;
   rows: RadarRow[];
   live: LiveRow[];
@@ -294,11 +300,19 @@ export function calibrate(snapshot: Snapshot): Calibration {
   const missA = miss(even, odd);
   const missB = miss(odd, even);
   const round2 = (n: number): number => Math.round(n * 100) / 100;
+  // The ratio quartiles use the same sorted ratios the median came from
+  // (nearest-rank: sorted[floor((n-1) * q)]). They are the Bear/Bull ends of a
+  // row's valuation interval — the spread of the live set itself, not a new fit.
+  const sortedRatios = [...ratios].sort((a, b) => a - b);
+  const quartile = (q: number): number =>
+    Math.round(sortedRatios[Math.floor((sortedRatios.length - 1) * q)]! * 1e4) / 1e4;
   return {
     multiple: Math.round(multiple * 1e4) / 1e4,
     n: set.length,
     aggregate: Math.round(aggregate * 1e4) / 1e4,
     all_live_median: Math.round(allLiveMedian * 1e4) / 1e4,
+    ratio_p25: quartile(0.25),
+    ratio_p75: quartile(0.75),
     holdout_median_miss_a: round2(missA[Math.floor(missA.length / 2)]!),
     holdout_p75_miss_a: round2(missA[Math.floor(missA.length * 0.75)]!),
     holdout_median_miss_b: round2(missB[Math.floor(missB.length / 2)]!),
@@ -354,6 +368,55 @@ export function passesWatchlistRule(p: SnapshotProtocol): boolean {
     !WRAPPED_WORD.test(p.name) &&
     !EXCHANGE_PREFIX.test(p.name)
   );
+}
+
+/** Every check of the watchlist rule one protocol fails, in plain words — the
+ *  audit drawer lists these verbatim, so a row's exclusion is checkable, not asserted.
+ *  A row can fail more than one check; the list names each one that fired. */
+export function failReasons(p: SnapshotProtocol): string[] {
+  const reasons: string[] = [];
+  if (p.category === null) reasons.push('no category recorded');
+  else if (EXCLUDED_CATEGORIES.has(p.category)) reasons.push(`category "${p.category}" is excluded`);
+  if (VERSIONED.test(p.name)) reasons.push('name ends in a version marker');
+  const wrapped = p.name.match(WRAPPED_WORD);
+  if (wrapped !== null) reasons.push(`name contains "${wrapped[0].toLowerCase()}"`);
+  const exchange = p.name.match(EXCHANGE_PREFIX);
+  if (exchange !== null) reasons.push(`name starts with exchange name "${exchange[0]}"`);
+  return reasons;
+}
+
+/** One set-aside protocol for the audit drawer: below the floor, pre-token, and
+ *  failing the watchlist rule — with the exact reasons it failed. */
+export interface SetAsideRow {
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  reasons: string[];
+}
+
+/** The set-aside pool, strongest TVL first: the same loop buildBoard counts, so
+ *  this list's length is exactly the board's set-aside size (72). Above-floor
+ *  protocols are never in it — the board only ranks the watchlist above the floor. */
+export function setAsideRows(snapshot: Snapshot): SetAsideRow[] {
+  const watchlist = new Set(snapshot.watchlist);
+  const rows: SetAsideRow[] = [];
+  for (const p of snapshot.protocols) {
+    if (watchlist.has(p.slug) || p.tvl_usd >= snapshot.floor_usd) continue;
+    if (!isPreToken(p)) continue;
+    if (passesWatchlistRule(p)) continue;
+    rows.push({
+      slug: p.slug,
+      name: p.name,
+      category: p.category,
+      chains: p.chains,
+      tvl_usd: p.tvl_usd,
+      reasons: failReasons(p),
+    });
+  }
+  rows.sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1));
+  return rows;
 }
 
 /** The snapshot's protocol by slug. */
@@ -478,6 +541,7 @@ function weeklyActionFor(p: SnapshotProtocol): string {
   if (c.includes('bridge')) return 'Bridge a small amount back so both directions are used.';
   if (c.includes('prediction')) return 'Place one more market position on a different outcome.';
   if (c.includes('staking') || c.includes('restak')) return 'Restake the receipt once if the protocol offers it, otherwise vote in its governance.';
+  if (c.includes('curator') || c.includes('allocator')) return 'Vote in the vault’s governance or re-allocate once, so the position is active, not idle.';
   return 'Make one qualifying action each week, such as a deposit, a swap or a vote.';
 }
 
@@ -633,6 +697,7 @@ export function buildRadar(
     early_size: earlySize,
     live_size: live.length,
     set_aside_size: setAsideSize,
+    set_aside_rows: setAsideRows(snapshot),
     calibration,
     rows: board.map(radarRow),
     live,

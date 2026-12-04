@@ -333,3 +333,50 @@ parity check and the baseline invariant test (below).
   version (dashboard presentation only).
 - Not submitted: this is a local candidate only. Submission (and a fresh
   official `check` + transcript bundle) is a separate step after review.
+
+## 10. Fase 3C — S3 coverage audit + decision-grade farm plans (2026-12-04)
+
+The 2 Dec decision (all three helper AIs consulted) was S3 = coverage +
+decision-grade farm plans, with a hard 5 Dec gate (≥93.5% → S4 Final,
+<92% → stop). The pre-build gate run 3 Dec FAILED the expansion plan: only
+20 unscored pre-token protocols above the $50M floor pass the house watchlist
+rule (gate required ≥60), and several look like children of an already-scored
+parent (Sentora Curator, $2.76B, would sit above rank-1 Steakhouse). So S3
+added no rows — the honest story is completeness, not breadth.
+
+What S3 built, on the frozen model:
+- Coverage audit: waterfall 758 snapshot → 274 audited → 96 quarantined
+  (72 set aside by the exclusion rule + 24 live-token) → 178 clean scored,
+  "178 of 178 eligible (100%)". The 96 quarantined rows are listed with
+  their exact fail reason each (excluded category 58, wrapped word 12,
+  versioned name 9, exchange prefix 1 — a row can fail more than one check).
+  The other 484 protocols are named, not hidden: 392 live-token outside the
+  top 24 by market cap, 92 pre-token above the floor and not on the watchlist.
+  The 72 set-aside rows now ship in data.js (`set_aside_rows`) with reasons
+  recomputed by the same rule code; the live 24 were already there.
+- Farm ROI: per-row Bear/Base/Bull NetReturn + break-even airdrop % +
+  break-even capital, from the hold-out p25/p75 interval only. Assumptions,
+  printed next to every number that uses them: community airdrop 5–10% of
+  implied value (Base 7.5%), forgone USDC yield 5% APR over the hold, capture
+  split pro-rata by TVL share. Capital is a deposit the farmer keeps; gas +
+  forgone yield are the costs. Steakhouse at $150: NetReturn Base −$19.43,
+  break-even airdrop 74.2% — the plan says plainly when a position does not
+  pay at that size.
+- 8 archetype playbooks (Lending, Perp DEX, Restaking/Curator, Yield/Points,
+  DEX/LP, Bridge/Infra, RWA, Specialty) mapped from all 30 snapshot
+  categories, ranges computed from each playbook's own rows; the curator
+  weekly action is now distinct (vote / re-allocate) instead of the generic
+  default — the only board.json change, step 4 of 47 curator/allocator rows.
+- Per-row p25/p75 valuation intervals (live mcap/TVL ratios 0.0477 / 1.0566,
+  n=119) + valuation decomposition (TVL × 0.2460 × G × A, stepwise dollars)
+  in every detail view, with a curator double-count caveat on vault
+  curators/allocators. No 30-day momentum is shown: the snapshot carries no
+  30-day change field.
+
+Verification: parity-check 12/12 (original 9 + set-aside rows, ratio
+quartiles, top-20 order); board values vs S2 verified by direct diff —
+0 value diffs, 0 order diffs over 178 rows; regression 34/34 (26 S2 + 8
+new S3 tests); local gate 7/7; two runs byte-identical. Screenshots retaken
+(8): the 4 submission shots + 2 S2 evidence shots refreshed, plus 7-audit
+and 8-roi in screenshots/s3-evidence/ (subdirectories never reach out/).
+Not submitted: this is a local candidate only.

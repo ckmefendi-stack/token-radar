@@ -255,3 +255,25 @@ tbody tr[data-selected="true"] { background: color-mix(in srgb, var(--accent) 8%
   .sb-readout { max-width: none; white-space: normal; }
   .sb-param input[type="range"] { width: 56px; }
 }
+
+/* Fase 3C (S3): coverage audit, archetype playbooks, farm ROI, valuation
+   decomposition. Same theme variables as everything above. */
+.audit { margin-top: var(--step-4); padding: var(--step-4) var(--step-5); display: grid; gap: var(--step-3); }
+.audit-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--step-3); flex-wrap: wrap; }
+.waterfall { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--step-2); }
+.waterfall div { display: grid; gap: 2px; padding: var(--step-3) var(--step-4); background: var(--canvas); border: 1px solid var(--border); border-radius: var(--radius-control); }
+.waterfall span { color: var(--muted); font-size: 12px; }
+.waterfall b { font-family: var(--font-num); font-size: 18px; font-weight: 600; }
+.audit-table tbody tr, .playbook-table tbody tr { cursor: default; }
+.audit-table tbody tr:hover, .playbook-table tbody tr:hover { background: transparent; }
+.playbooks { display: grid; gap: var(--step-2); }
+.playbooks h3 { margin-top: var(--step-2); }
+.roi-note { max-width: 110ch; }
+.decomp { display: grid; gap: var(--step-2); font-family: var(--font-num); font-size: 13px; margin-top: var(--step-3); }
+.decomp div { display: flex; justify-content: space-between; gap: var(--step-3); }
+.decomp span { color: var(--muted); font-family: var(--font-body); }
+.caveat { margin-top: var(--step-3); padding: var(--step-3) var(--step-4); border: 1px solid var(--negative); border-left-width: 4px; border-radius: var(--radius-control); font-size: 13px; }
+
+@media (max-width: 900px) {
+  .waterfall { grid-template-columns: repeat(2, 1fr); }
+}

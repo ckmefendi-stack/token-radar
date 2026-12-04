@@ -77,6 +77,17 @@ prominent weekly actions — model frozen, parity worst diff 0 over 178 rows.
 Regression 16 passed / 0 failed / 4 skipped (compare + sandbox are S2),
 local gate 7/7, two runs byte-identical (see ANALYSIS.md §9).
 
+Fase 3C / S3 done (2026-12-04, local candidate, NOT submitted): coverage audit
++ decision-grade farm plans. The pre-build gate (3 Dec) failed the expansion
+plan — only 20 unscored protocols pass the house rule, the gate required ≥60 —
+so no new rows were added: the board stays 178 rows, audited 274 of 758, with
+all 96 quarantined rows listed with their exact fail reasons. 8 archetype
+playbooks, per-row Bear/Base/Bull NetReturn + break-even from the hold-out
+p25/p75 interval, valuation decomposition + p25/p75 interval in every detail
+view, curator double-count caveat. Model frozen (0.2460, same board values —
+0 value diffs vs S2), parity 12/12, regression 34/34, local gate 7/7, two runs
+byte-identical (see ANALYSIS.md §10).
+
 ## License
 
 MIT — see `LICENSE`.

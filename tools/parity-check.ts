@@ -4,7 +4,7 @@
 // Usage: node tools/parity-check.ts --snapshot <path-to-snapshot.json> --data out/data.js
 // Exit 0 when every assertion passes, 1 otherwise. No writes, no network.
 import { readFileSync } from 'node:fs';
-import { buildRadar, impliedValue, isPreToken, parseSnapshot } from '../lib/model.ts';
+import { buildRadar, impliedValue, isPreToken, parseSnapshot, setAsideRows } from '../lib/model.ts';
 
 function arg(name: string, fallback: string): string {
   const at = process.argv.indexOf(`--${name}`);
@@ -110,7 +110,53 @@ check('data_js_integrity',
   /^[0-9a-f]{64}$/.test(data.integrity.snapshot_sha256),
   `sha=${data.integrity.snapshot_sha256.slice(0, 12)}...`);
 
-// 10. Chain inventory for the S1 chain filter (info only, never a failure).
+// 10. data.js carries the 72 set-aside rows with their exact fail reasons,
+// recomputed from the snapshot by the same rule (length, order, reasons).
+const recomputedSetAside = setAsideRows(snapshot);
+let setAsideOk =
+  data.set_aside_rows.length === 72 && radar.set_aside_size === 72 && recomputedSetAside.length === 72;
+if (setAsideOk) {
+  for (let i = 0; i < 72; i++) {
+    const a = data.set_aside_rows[i]!;
+    const b = recomputedSetAside[i]!;
+    if (a.slug !== b.slug || a.name !== b.name || a.tvl_usd !== b.tvl_usd || JSON.stringify(a.reasons) !== JSON.stringify(b.reasons)) {
+      setAsideOk = false;
+      break;
+    }
+  }
+}
+check('data_js_set_aside', setAsideOk, `rows=${data.set_aside_rows.length} set_aside_size=${radar.set_aside_size}`);
+
+// 11. Ratio quartiles: p25/p75 of the live mcap/TVL ratios (nearest-rank),
+// the Bear/Bull ends of a row's valuation interval.
+const calSet = snapshot.protocols.filter(
+  (p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX',
+);
+const ratios = calSet.map((p) => p.mcap_usd! / p.tvl_usd).sort((a, b) => a - b);
+const quartile = (f: number): number => Math.round(ratios[Math.floor((ratios.length - 1) * f)]! * 1e4) / 1e4;
+check(
+  'calibration_quartiles',
+  radar.calibration.ratio_p25 === quartile(0.25) &&
+    radar.calibration.ratio_p75 === quartile(0.75) &&
+    data.calibration.ratio_p25 === quartile(0.25) &&
+    data.calibration.ratio_p75 === quartile(0.75),
+  `p25=${radar.calibration.ratio_p25} p75=${radar.calibration.ratio_p75}`,
+);
+
+// 12. Top 20 order is the S2 order (no new entrant, no reshuffle on defaults).
+const TOP20_S2 = [
+  'steakhouse-financial', 'gauntlet', 'veda', 'usdd', 'upshift', 'nonce-capital', 'onre',
+  'bittensor-dtao', 'symbiotic', 'opentrade', 'rockawayx', 'plume-vaults', 'hive-protocol',
+  'hyperithm', 'k3-capital', 'lightning-network', 'r25', 'b14g', 'lagoon', 'clearstar',
+];
+check(
+  'top20_unchanged',
+  board.slice(0, 20).every((r, i) => r.slug === TOP20_S2[i]) &&
+    data.rows.slice(0, 20).every((r, i) => r.slug === TOP20_S2[i]),
+  `top20=${board.slice(0, 20).map((r) => r.slug).join(',')}`,
+);
+
+// 13. Chain inventory for the S1 chain filter (info only, never a failure).
 const chainCounts = new Map<string, number>();
 for (const row of data.rows) for (const c of row.chains) chainCounts.set(c, (chainCounts.get(c) ?? 0) + 1);
 const chains = [...chainCounts.entries()].sort((a, b) => b[1] - a[1]);
